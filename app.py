@@ -992,14 +992,13 @@ st.write("Use the sidebar to configure the transients and solar wind plasma prop
 
 if st.button("Run simulation", type="primary"):
     with st.spinner('Computing MHD turbulent cascade and solar wind transients...'):
-        time_h, freqs, taus, scale_h, used_seed, sim_data = run_simulation(cfg)
+        time_h, freqs, taus, used_seed, sim_data = run_simulation(cfg)
 
         # Saving to session_state
         st.session_state['sim_completed'] = True
         st.session_state['time_h'] = time_h
         st.session_state['freqs'] = freqs
         st.session_state['taus'] = taus
-        st.session_state['scale_h'] = scale_h
         st.session_state['used_seed'] = used_seed
         st.session_state['sim_data'] = sim_data
 
@@ -1010,7 +1009,6 @@ if st.session_state.get('sim_completed', False):
     time_h = st.session_state['time_h']
     freqs = st.session_state['freqs']
     taus = st.session_state['taus']
-    scale_h = st.session_state['scale_h']
     used_seed = st.session_state['used_seed']
     sim_data = st.session_state['sim_data']
 
