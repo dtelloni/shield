@@ -1344,17 +1344,12 @@ if st.session_state.get('sim_completed', False):
     st.markdown("### 💾 Export data")
     st.markdown(f'**Select the datasets and variables to download for Probe {p_idx+1} ({r_probes[p_idx]:.2f} au, {lon_probes[p_idx]:.2f}°):**')
 
-    col1, col2, col3 = st.columns(3)
+    sim_b = st.checkbox("Magnetic field", key="sim_b")
+    sim_v = st.checkbox("Solar wind velocity", key="sim_v")
+    sim_n = st.checkbox("Density", key="sim_n")
+    sim_t = st.checkbox("Temperature", key="sim_t")
 
-    with col1:
-        export_sim = st.checkbox("**(1) Synthetic data**", value=True, key="exp_sim")
-        if export_sim:
-            sim_b = st.checkbox("Magnetic field", key="sim_b")
-            sim_v = st.checkbox("Solar wind velocity", key="sim_v")
-            sim_n = st.checkbox("Density", key="sim_n")
-            sim_t = st.checkbox("Temperature", key="sim_t")
-
-    if not (export_sim):
+    if not (sim_b or sim_v or sim_n or sim_t):
         st.warning("⚠️ Select at least one dataset and variable to download")
     else:
         data_columns = [time_h]
