@@ -44,7 +44,7 @@ python reproduce_figures.py
 
 If you use this software, please cite the accompanying paper and the Zenodo archive:
 
-- D. Telloni, S. Guastavino, M. Piana, *A Multiscale Synthetic Framework for Multi-Point Modeling of the Inner Heliosphere*, Communications in Nonlinear Science and Numerical Simulation (submitted).
+- D. Telloni, S. Guastavino, M. Piana, *A Modular Multiscale Synthetic Framework for Multi-Point Modeling of the Inner Heliosphere*, Communications in Nonlinear Science and Numerical Simulation (submitted).
 - Software archive: `https://doi.org/10.5281/zenodo.24899569`
 
 ## License
