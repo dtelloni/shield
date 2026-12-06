@@ -1342,59 +1342,63 @@ if st.session_state.get('sim_completed', False):
 
     # Data download
     st.markdown("### 💾 Export data")
-    st.markdown(f'**Select the datasets and variables to download for Probe {p_idx+1} ({r_probes[p_idx]:.2f} au, {lon_probes[p_idx]:.2f}°):**')
 
-    sim_b = st.checkbox("Magnetic field", key="sim_b")
-    sim_v = st.checkbox("Solar wind velocity", key="sim_v")
-    sim_n = st.checkbox("Density", key="sim_n")
-    sim_t = st.checkbox("Temperature", key="sim_t")
-
-    if not (sim_b or sim_v or sim_n or sim_t):
-        st.warning("⚠️ Select at least one dataset and variable to download")
+    if selected_probe == "All probes":
+        st.info("💡 Select a specific probe from the dropdown menu above to export its time series data")
     else:
-        data_columns = [time_h]
-        header_names = ["Time [h]"]
+        st.markdown(f'**Select the datasets and variables to download for Probe {p_idx+1} ({r_probes[p_idx]:.2f} au, {lon_probes[p_idx]:.2f}°):**')
 
-        p_idx = int(selected_probe.split(" ")[1]) - 1
+        sim_b = st.checkbox("Magnetic field", value=True, key="sim_b")
+        sim_v = st.checkbox("Solar wind velocity", value=True, key="sim_v")
+        sim_n = st.checkbox("Density", value=True, key="sim_n")
+        sim_t = st.checkbox("Temperature", value=True, key="sim_t")
 
-        if sim_b:
-            data_columns.extend([sim_data['bx'][p_idx], sim_data['by'][p_idx], sim_data['bz'][p_idx], sim_data['b'][p_idx]])
-            header_names.extend(["Bx [nT]", "By [nT]", "Bz [nT]", "B [nT]"])
-
-        if sim_v:
-            data_columns.extend([sim_data['vx'][p_idx], sim_data['vy'][p_idx], sim_data['vz'][p_idx], sim_data['v'][p_idx]])
-            header_names.extend(["Vx [km/s]", "Vy [km/s]", "Vz [km/s]", "V [km/s]"])
-
-        if sim_n:
-            data_columns.extend([sim_data['n_density'][p_idx]])
-            header_names.extend(["n [1/cm3]"])
-
-        if sim_t:
-            data_columns.extend([sim_data['t_temperature'][p_idx]])
-            header_names.extend(["T [K]"])
-
-        if len(data_columns) == 1:
-            st.warning("⚠️ Check at least one variable")
+        if not (sim_b or sim_v or sim_n or sim_t):
+            st.warning("⚠️ Select at least one dataset and variable to download")
         else:
-            out_data = np.column_stack(data_columns)
+            data_columns = [time_h]
+            header_names = ["Time [h]"]
 
-            columns_legend = "\n".join([f" {i+1}: {name}" for i, name in enumerate(header_names)])
+            p_idx = int(selected_probe.split(" ")[1]) - 1
 
-            full_header = (
-                f"SHIELD Mission - Time series export\n"
-                f"Probe: {p_idx + 1} | Heliocentric distance: {r_probes[p_idx]:.2f} au | Heliographic longitute: {lon_probes[i]:.2f}°\n"
-                f"Random seed: {used_seed}\n"
-                f"{'-' * 50}\n"
-                f"Columns:\n"
-                f"{columns_legend}"
-            )
+            if sim_b:
+                data_columns.extend([sim_data['bx'][p_idx], sim_data['by'][p_idx], sim_data['bz'][p_idx], sim_data['b'][p_idx]])
+                header_names.extend(["Bx [nT]", "By [nT]", "Bz [nT]", "B [nT]"])
 
-            buffer = io.StringIO()
-            np.savetxt(buffer, out_data, fmt="%.6f", header=full_header, comments="# ")
+            if sim_v:
+                data_columns.extend([sim_data['vx'][p_idx], sim_data['vy'][p_idx], sim_data['vz'][p_idx], sim_data['v'][p_idx]])
+                header_names.extend(["Vx [km/s]", "Vy [km/s]", "Vz [km/s]", "V [km/s]"])
 
-            st.download_button(
-                label=f"💾 Download txt file ({out_data.shape[1]} columns)",
-                data=buffer.getvalue(),
-                file_name=f"shield_data_P{p_idx + 1}_{r_probes[p_idx]:.2f}au.txt",
-                mime="text/plain"
-            )
+            if sim_n:
+                data_columns.extend([sim_data['n_density'][p_idx]])
+                header_names.extend(["n [1/cm3]"])
+
+            if sim_t:
+                data_columns.extend([sim_data['t_temperature'][p_idx]])
+                header_names.extend(["T [K]"])
+
+            if len(data_columns) == 1:
+                st.warning("⚠️ Check at least one variable")
+            else:
+                out_data = np.column_stack(data_columns)
+
+                columns_legend = "\n".join([f" {i+1}: {name}" for i, name in enumerate(header_names)])
+
+                full_header = (
+                    f"SHIELD Mission - Time series export\n"
+                    f"Probe: {p_idx + 1} | Heliocentric distance: {r_probes[p_idx]:.2f} au | Heliographic longitute: {lon_probes[p_idx]:.2f}°\n"
+                    f"Random seed: {used_seed}\n"
+                    f"{'-' * 50}\n"
+                    f"Columns:\n"
+                    f"{columns_legend}"
+                )
+
+                buffer = io.StringIO()
+                np.savetxt(buffer, out_data, fmt="%.6f", header=full_header, comments="# ")
+
+                st.download_button(
+                    label=f"💾 Download txt file ({out_data.shape[1]} columns)",
+                    data=buffer.getvalue(),
+                    file_name=f"shield_data_P{p_idx + 1}_{r_probes[p_idx]:.2f}au.txt",
+                    mime="text/plain"
+                )
