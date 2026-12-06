@@ -24,5 +24,5 @@ Interactive web interface (no installation required):
 
 ```bash
 git clone [https://github.com/](https://github.com/)dtelloni/shield.git
-cd <REPO_NAME>
+cd shield
 pip install -r requirements.txt
