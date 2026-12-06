@@ -1126,7 +1126,7 @@ if st.session_state.get('sim_completed', False):
     probe_names = [f"Probe {i+1} ({r_probes[i]:.2f} au, {lon_probes[i]:.2f}°)" for i in range(num_probes)] + ["All probes"]
     selected_probe = st.selectbox("Select the probe:", probe_names)
 
-    tab_B, tab_V, tab_N, tab_T, tab_SEP = st.tabs(["Magnetic field", "Solar wind velocity", "Density", "Temperature", "Particle"])
+    tab_B, tab_V, tab_N, tab_T = st.tabs(["Magnetic field", "Solar wind velocity", "Density", "Temperature"])
 
     with tab_B:
         if selected_probe == "All probes":
