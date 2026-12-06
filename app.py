@@ -4,6 +4,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.cm as cm
 import scipy.special as sp
+import scipy.signal as signal
 from scipy.optimize import fsolve
 
 # ==============================================================================
@@ -106,48 +107,53 @@ def _lognormal_logfield_psd(n_buf, dt, t_integral, lambda2):
     """
     Real-FFT power spectrum of the stationary Gaussian log-field omega(t) with
     Polya-positive-definite logarithmic covariance truncated at integral scale T_L:
-        C_omega(tau) = lambda^2 * max(0, ln(T_L / (|tau| + dt)))
-    Guarantees strict stationarity, zero dyadic artifacts, and exact N-invariance.
+        C_omega(tau) = lambda^2 * max(0, ln(T_L / (|tau| + 0.25 * dt)))
+    Guarantees strict stationarity, zero dyadic artifacts, exact N-invariance,
+    and minimal small-scale slope bias in zeta_q.
     """
     k = np.arange(n_buf)
     lag_steps = np.minimum(k, n_buf - k)
     tau = lag_steps * dt
 
     t_L = max(float(t_integral), 2.0 * dt)
-    c_tau = float(lambda2) * np.maximum(0.0, np.log(t_L / (tau + dt)))
+    c_tau = float(lambda2) * np.maximum(0.0, np.log(t_L / (tau + 0.25 * dt)))
     c0 = float(c_tau[0])
     s_omega = np.maximum(np.real(np.fft.rfft(c_tau)), 0.0)
     return s_omega, c0
 
 
-def _generate_confined_p_model_1d(n_buf, dt, t_integral, p_sim, rng):
+def _generate_correlated_confined_p_model(
+    num_probes, n_buf, dt, t_integral, p_sim, chol_L, rng_list
+):
     """
-    Binomial multiplicative cascade (p-model) strictly confined to dyadic blocks
-    of length L_b = 2^floor(log2(T_L / dt)) <= T_break, tiled across the buffer
-    with independent realizations and a uniform random circular shift to eliminate
-    dyadic grid anchoring and window-length (N) dependence.
+    Binomial multiplicative cascade (p-model) confined to dyadic blocks of length
+    L_b = 2^floor(log2(T_L / dt)) <= T_break, using a Gaussian copula (chol_L)
+    on the Bernoulli multipliers so every probe preserves exact marginal binomial
+    multifractal statistics while correlated probes share cascade structures.
     """
     n_steps = max(1, int(np.floor(np.log2(max(t_integral / dt, 2.0)))))
     block_len = 2 ** n_steps
     n_blocks = int(np.ceil(n_buf / block_len)) + 1
+    total_len = n_blocks * block_len
 
-    out = np.empty(n_blocks * block_len, dtype=float)
-    for b in range(n_blocks):
-        casc = np.ones(block_len, dtype=float)
-        for s in range(n_steps):
-            n_seg = 1 << s
-            seg_len = block_len // n_seg
-            half = seg_len // 2
-            flips = rng.random(n_seg) > 0.5
-            m1 = np.where(flips, 2.0 * p_sim, 2.0 * (1.0 - p_sim))
-            m2 = np.where(flips, 2.0 * (1.0 - p_sim), 2.0 * p_sim)
-            casc_view = casc.reshape(n_seg, seg_len)
-            casc_view[:, :half] *= m1[:, None]
-            casc_view[:, half:] *= m2[:, None]
-        out[b * block_len : (b + 1) * block_len] = casc
+    out = np.ones((num_probes, total_len), dtype=float)
+    for s in range(n_steps):
+        n_seg = 1 << s
+        seg_len = block_len // n_seg
+        half = seg_len // 2
+        z_indep = np.vstack([r.standard_normal(n_blocks * n_seg) for r in rng_list])
+        z_corr = chol_L @ z_indep
+        flips = z_corr > 0.0  # Exact marginal P = 0.5 for every probe
 
-    shift = int(rng.integers(0, block_len))
-    return out[shift : shift + n_buf]
+        m1 = np.where(flips, 2.0 * p_sim, 2.0 * (1.0 - p_sim))
+        m2 = np.where(flips, 2.0 * (1.0 - p_sim), 2.0 * p_sim)
+
+        view = out.reshape(num_probes, n_blocks * n_seg, seg_len)
+        view[:, :, :half] *= m1[:, :, None]
+        view[:, :, half:] *= m2[:, :, None]
+
+    shift = int(rng_list[0].integers(0, block_len))
+    return out[:, shift : shift + n_buf]
 
 
 def generate_correlated_turbulent_fields(
@@ -222,21 +228,15 @@ def generate_correlated_turbulent_fields(
                 mod_i = 1.0
             delta_xi[i] = eta_corr[i] * mod_i
     else:
-        # Confined random-shifted binomial p-model
-        delta_xi_indep = np.empty((num_probes, n_buf), dtype=float)
-        for i in range(num_probes):
-            if intermittency_param > 0.5:
-                mu_i = _generate_confined_p_model_1d(
-                    n_buf, dt, t_integral, intermittency_param, rng_meas[i]
-                )
-                delta_xi_indep[i] = eta_indep[i] * np.sqrt(mu_i)
-            else:
-                delta_xi_indep[i] = eta_indep[i]
-        delta_xi = (
-            chol_L @ delta_xi_indep
-            if not np.allclose(chol_L, np.eye(num_probes))
-            else delta_xi_indep
-        )
+        # Confined random-shifted binomial p-model with Gaussian-copula spatial mixing
+        eta_corr = chol_L @ eta_indep
+        if intermittency_param > 0.5:
+            mu_corr = _generate_correlated_confined_p_model(
+                num_probes, n_buf, dt, t_integral, intermittency_param, chol_L, rng_meas
+            )
+            delta_xi = eta_corr * np.sqrt(mu_corr)
+        else:
+            delta_xi = eta_corr
 
     # Fractional spectral coloring + exact sub-sample advective time shift
     start = (n_buf - n_points) // 2
@@ -339,6 +339,33 @@ def compute_psd_segment(x, dt, mask=None):
 
     freqs = np.fft.rfftfreq(n_seg, d=dt)[1:-1]
     return freqs, psd
+
+
+def compute_welch_compressibility(b_mag, bx, by, bz, dt, mask=None):
+    """
+    Computes magnetic compressibility C_B(f) <= 1 via Welch averaged periodograms
+    and the exact integrated variance ratio sum(E_|B|) / sum(E_tr).
+    """
+    if mask is not None:
+        s0, s1 = _longest_contiguous_true_slice(mask)
+        if (s1 - s0) < 256:
+            s0, s1 = 0, len(b_mag)
+    else:
+        s0, s1 = 0, len(b_mag)
+
+    n_seg = s1 - s0
+    nperseg = min(512, n_seg, max(64, n_seg // 8))
+    fs = 1.0 / dt
+
+    f_w, p_b = signal.welch(b_mag[s0:s1] - np.mean(b_mag[s0:s1]), fs=fs, nperseg=nperseg)
+    _, p_bx = signal.welch(bx[s0:s1] - np.mean(bx[s0:s1]), fs=fs, nperseg=nperseg)
+    _, p_by = signal.welch(by[s0:s1] - np.mean(by[s0:s1]), fs=fs, nperseg=nperseg)
+    _, p_bz = signal.welch(bz[s0:s1] - np.mean(bz[s0:s1]), fs=fs, nperseg=nperseg)
+
+    p_tr = p_bx + p_by + p_bz
+    cb_welch = np.clip(p_b[1:] / (p_tr[1:] + 1e-30), 0.0, 1.0)
+    cb_integrated = float(np.sum(p_b[1:]) / (np.sum(p_tr[1:]) + 1e-30))
+    return f_w[1:], cb_welch, cb_integrated
 
 
 def calculate_probe_metrics(
@@ -719,7 +746,7 @@ def run_simulation(cfg):
     keys_list = [
         "cme_mask", "stationary_mask", "cme_bounds", "hcs_time", "sheath_bounds",
         "bx", "by", "bz", "b", "vx", "vy", "vz", "v", "n_density", "t_temperature",
-        "p_tot_macro", "psd_freqs", "psd_com_b", "psd_dir_b", "psd_dir_v",
+        "p_tot_macro", "psd_freqs", "comp_freqs", "psd_com_b", "psd_dir_b", "psd_dir_v",
         "psd_rho", "psd_t", "mag_comp",
         "flatness_b", "flatness_v", "flatness_rho", "flatness_t",
         "zeta_q_b", "zeta_q_v", "zeta_q_rho", "zeta_q_t",
@@ -850,29 +877,8 @@ def run_simulation(cfg):
         gn_i = gn_f[i] * s_f + gn_s[i] * s_s
         gt_i = gt_f[i] * s_f + gt_s[i] * s_s
 
-        # Convert transverse magnetic fluctuations to Alfven units [km/s] using local background density
-        # Under WKB: db_perp ~ r^-3/2 and sqrt(n_0) ~ r^-1 => db_A,perp ~ r^-1/2 automatically!
-        inv_sqrt_n_bg = ALFVEN_CONV / np.sqrt(np.maximum(n_bg_pre_hps, 1e-6))
-        db_a1_i = db_p1_i * inv_sqrt_n_bg
-        db_a2_i = db_p2_i * inv_sqrt_n_bg
-        dw_a1_i = dw_p1_b * inv_sqrt_n_bg
-        dw_a2_i = dw_p2_b * inv_sqrt_n_bg
-
-        # Rigorous Eq. 19: Alfvenic coupling strictly in Alfven units on transverse modes only,
-        # with explicit outward-propagating polarity sign -Pi(t) (reverses across HCS!)
-        sqrt_rA = np.sqrt(r_A_i)
-        sqrt_1m_rho2 = np.sqrt(np.maximum(1.0 - rho_vb_i ** 2, 0.0))
-
-        dv_p1_i = sqrt_rA * (-pi_hcs_i * rho_vb_i * db_a1_i + sqrt_1m_rho2 * dw_a1_i)
-        dv_p2_i = sqrt_rA * (-pi_hcs_i * rho_vb_i * db_a2_i + sqrt_1m_rho2 * dw_a2_i)
-
-        # Reconstruct 3D velocity field
-        vx_i = v_sw_i + dv_par_i * u_par_x + dv_p1_i * u_p1_x
-        vy_i = dv_par_i * u_par_y + dv_p1_i * u_p1_y
-        vz_i = dv_p2_i
-
-        # Reconstruct 3D magnetic field via norm-preserving directional projection
-        # eliminating spurious 2nd-order compressibility while preserving a finite HCS floor
+        # 1) Reconstruct 3D magnetic field FIRST via norm-preserving directional projection
+        #    eliminating spurious 2nd-order compressibility while preserving a finite HCS floor
         b0_signed_x = pi_hcs_i * b0_x_i
         b0_signed_y = pi_hcs_i * b0_y_i
 
@@ -898,6 +904,37 @@ def run_simulation(cfg):
         bx_bg_mean = b0_signed_x.copy()
         by_bg_mean = b0_signed_y.copy()
         bz_bg_mean = np.zeros(n_points)
+
+        # 2) Extract post-projection transverse magnetic fluctuations and couple to velocity
+        #    in Alfven units (eliminates spherical-projection bias on r_A and sigma_c!)
+        db_p1_eff = bx_i * u_p1_x + by_i * u_p1_y
+        db_p2_eff = bz_i
+
+        std_dw1 = float(np.std(dw_p1_b))
+        std_dw2 = float(np.std(dw_p2_b))
+        dw_p1_eff = dw_p1_b * (float(np.std(db_p1_eff)) / std_dw1) if std_dw1 > 1e-12 else np.zeros(n_points)
+        dw_p2_eff = dw_p2_b * (float(np.std(db_p2_eff)) / std_dw2) if std_dw2 > 1e-12 else np.zeros(n_points)
+
+        # Under WKB: db_perp ~ r^-3/2 and sqrt(n_0) ~ r^-1 => db_A,perp ~ r^-1/2 automatically!
+        inv_sqrt_n_bg = ALFVEN_CONV / np.sqrt(np.maximum(n_bg_pre_hps, 1e-6))
+        db_a1_i = db_p1_eff * inv_sqrt_n_bg
+        db_a2_i = db_p2_eff * inv_sqrt_n_bg
+        dw_a1_i = dw_p1_eff * inv_sqrt_n_bg
+        dw_a2_i = dw_p2_eff * inv_sqrt_n_bg
+
+        # Rigorous Eq. 19: Alfvenic coupling strictly in Alfven units on transverse modes only,
+        # with polarity-consistent rho_eff(t) = -Pi(t) * rho_vb(t) keeping kinetic variance constant
+        sqrt_rA = np.sqrt(r_A_i)
+        rho_eff_i = -pi_hcs_i * rho_vb_i
+        sqrt_1m_rho_eff2 = np.sqrt(np.maximum(1.0 - rho_eff_i ** 2, 0.0))
+
+        dv_p1_i = sqrt_rA * (rho_eff_i * db_a1_i + sqrt_1m_rho_eff2 * dw_a1_i)
+        dv_p2_i = sqrt_rA * (rho_eff_i * db_a2_i + sqrt_1m_rho_eff2 * dw_a2_i)
+
+        # Reconstruct 3D velocity field
+        vx_i = v_sw_i + dv_par_i * u_par_x + dv_p1_i * u_p1_x
+        vy_i = dv_par_i * u_par_y + dv_p1_i * u_p1_y
+        vz_i = dv_p2_i
 
         # Multiplicative log-normal thermodynamic drivers (ZERO clipping, strictly positive!)
         rel_var_n = (bg["var_n_tot"] * (scale_r2 ** 2)) / (n_profile_i ** 2 + 1e-12)
@@ -1032,10 +1069,9 @@ def run_simulation(cfg):
                     time_sec > max(cme_end_sec_i, sheath_end_sec_i) + 10.0 * dt
                 )
 
-                # Macroscopic shock jump, sheath compression/heating, and MC thermodynamic depression
-                shock_step = 0.5 * (1.0 + np.tanh((time_sec - shock_time_sec_i) / w_sh_sec))
+                # Macroscopic shock jump confined strictly to sheath + MC (clean return to ambient wind)
                 v_jump_i = (cr_shock_i - 1.0) * cme_cfg["cme_v_jump_scale"]
-                vx_i = vx_i + v_jump_i * shock_step * (1.0 - 0.5 * xi_mc)
+                vx_i = vx_i + v_jump_i * (xi_sheath + 0.5 * xi_mc)
 
                 shock_b_comp = 1.0 + (cr_shock_i - 1.0) * xi_sheath
                 by_i = by_i * shock_b_comp
@@ -1083,9 +1119,10 @@ def run_simulation(cfg):
                     b_mc0_t = b_mc0_center_i * (r_mc_i_au / r_mc_t) ** 2
 
                     # Analytical integration of V_MC(t) = V_c - V_exp * tau over [-1, 1]
+                    # Leading edge enters at +e_1 (tau = -1) and trailing edge exits at -e_1 (tau = +1)
                     eps_exp = min(v_exp / (2.0 * max(v0_cme, 100.0)), 0.45)
                     tau_asym = np.clip(tau_clamped - eps_exp * (tau_clamped ** 2 - 1.0), -1.0, 1.0)
-                    x_chord_au = tau_asym * chord_half_au
+                    x_chord_au = -tau_asym * chord_half_au
 
                     r_tilde = np.clip(np.sqrt(x_chord_au ** 2 + p0_signed_au ** 2) / r_mc_t, 0.0, 1.0)
                     phi_cyl = np.arctan2(p0_signed_au, x_chord_au)
@@ -1144,7 +1181,10 @@ def run_simulation(cfg):
         _, psd_rho_i = compute_psd_segment(n_density_i, dt, mask=diag_mask)
         _, psd_t_i = compute_psd_segment(t_temperature_i, dt, mask=diag_mask)
 
-        mag_comp_i = psd_com_b_i / (psd_dir_b_i + 1e-30)
+        # Welch-averaged compressibility C_B(f) <= 1 and exact integrated variance ratio
+        f_comp_i, mag_comp_i, cb_mean_i = compute_welch_compressibility(
+            b_mag_i, bx_i, by_i, bz_i, dt, mask=diag_mask
+        )
 
         idx_brk_arr = np.where(f_psd >= f_break)[0]
         idx_brk = int(idx_brk_arr[0]) if len(idx_brk_arr) > 0 else max(1, len(f_psd) // 10)
@@ -1188,7 +1228,7 @@ def run_simulation(cfg):
             t_temperature=t_temperature_i,
             u_p1_x=u_p1_x,
             u_p1_y=u_p1_y,
-            magnetic_compressibility=mag_comp_i,
+            magnetic_compressibility=cb_mean_i,
             zeta_4_meas=zeta_b_i[3],
             cme_mask=cme_mask_i,
             r_au=r_i,
@@ -1214,6 +1254,7 @@ def run_simulation(cfg):
         out_lists["t_temperature"].append(t_temperature_i)
         out_lists["p_tot_macro"].append(p_tot_macro_i)
         out_lists["psd_freqs"].append(f_psd)
+        out_lists["comp_freqs"].append(f_comp_i)
         out_lists["psd_com_b"].append(psd_com_b_i)
         out_lists["psd_dir_b"].append(psd_dir_b_i)
         out_lists["psd_dir_v"].append(psd_dir_v_i)
@@ -1239,7 +1280,7 @@ def run_simulation(cfg):
         out_lists["metrics"].append(metrics_i)
 
     ragged_keys = {
-        "psd_freqs", "psd_com_b", "psd_dir_b", "psd_dir_v", "psd_rho", "psd_t",
+        "psd_freqs", "comp_freqs", "psd_com_b", "psd_dir_b", "psd_dir_v", "psd_rho", "psd_t",
         "mag_comp", "y_ref_b_53", "y_ref_b_1", "y_ref_v_53", "y_ref_v_1",
         "y_ref_rho_53", "y_ref_rho_1", "y_ref_t_53", "y_ref_t_1", "metrics",
     }
@@ -1327,10 +1368,11 @@ def plot_zeta_q(ax, q_vals, zeta_meas, zeta_th, title):
     ax.legend(loc="upper left", fontsize="small")
 
 
-def plot_mag_compressibility(ax, f, mag_comp, title):
-    ax.loglog(f, mag_comp, "k-", linewidth=0.9)
-    mean_comp = float(np.nanmean(mag_comp))
-    ax.axhline(mean_comp, color="r", linestyle="--", label=f"Mean = {mean_comp:.3f}")
+def plot_mag_compressibility(ax, f, mag_comp, title, mean_comp=None):
+    ax.loglog(f, mag_comp, "k-", linewidth=1.1)
+    mc = float(np.nanmean(mag_comp)) if mean_comp is None else float(mean_comp)
+    ax.axhline(mc, color="r", linestyle="--", label=f"Integrated $C_B$ = {mc:.3f}")
+    ax.set_ylim(1e-3, 1.3)
     ax.set_title(title)
     ax.set_ylabel(r"$C_{B}(f)$")
     ax.set_xlabel(r"$\mathrm{Frequency}\,\,[\mathrm{Hz}]$")
@@ -1680,7 +1722,7 @@ def main():
                     st.metric("Mean |V|", f"{m['mean_v']:.1f} km/s")
                     st.metric("Mean density <n>", f"{m['mean_n']:.2f} cm^-3")
                 with c4:
-                    st.metric("Mean compressibility <C_B>", f"{m['mean_comp']:.3f}")
+                    st.metric("Integrated compressibility C_B", f"{m['mean_comp']:.3f}")
                     st.metric("zeta_4 (meas / theory)", f"{m['zeta_4_meas']:.2f} / {zeta4_th:.2f}")
 
                 if m["dbm_tt_hours"] > 0.0 and np.isfinite(m["dbm_tt_hours"]):
@@ -1721,7 +1763,13 @@ def main():
                 fig1, axs1 = plt.subplots(2, 2, figsize=(10, 7.5))
                 f_p = sim_data["psd_freqs"][p_idx]
                 plot_psd(axs1[0, 0], f_p, sim_data["psd_dir_b"][p_idx], sim_data["y_ref_b_53"][p_idx], sim_data["y_ref_b_1"][p_idx], "Trace PSD of B", r"PSD [$\mathrm{nT}^2\mathrm{Hz}^{-1}$]", run_cfg["flags"], f_break)
-                plot_mag_compressibility(axs1[0, 1], f_p, sim_data["mag_comp"][p_idx], "Magnetic compressibility")
+                plot_mag_compressibility(
+                    axs1[0, 1],
+                    sim_data["comp_freqs"][p_idx],
+                    sim_data["mag_comp"][p_idx],
+                    "Magnetic compressibility",
+                    mean_comp=sim_data["metrics"][p_idx]["mean_comp"],
+                )
                 plot_flatness(axs1[1, 0], taus, sim_data["flatness_b"][p_idx], t_break_min, r"Flatness $\mathcal{F}(\tau)$ of $B_z$")
                 plot_zeta_q(axs1[1, 1], sim_data["q_values"], sim_data["zeta_q_b"][p_idx], sim_data["zeta_q_theory"], r"Scaling exponents $\zeta_q$ of $B_z$")
                 plt.tight_layout()
