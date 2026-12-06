@@ -7,123 +7,12 @@ import io
 import scipy.special as sp
 import scipy.signal as signal
 from scipy.optimize import fsolve
-from waveletFunctions import wavelet
 
-st.set_page_config(page_title="SHIELD E2E Mission Performance Model", layout="wide")
-
-# ==============
-# == 1. LOGIN ==
-# ==============
-
-#def check_password():
-#
-#     def password_entered():
-#         username = "dtelloni"
-#         password = "_E2E_Slrrbtr_"
-#
-#         if st.session_state["username"] == username and st.session_state["password"] == password:
-#             st.session_state["password_correct"] = True
-#
-#             del st.session_state["password"]
-#             del st.session_state["username"]
-#         else:
-#             st.session_state["password_correct"] = False
-#
-#     if "password_correct" not in st.session_state:
-#         st.title("🔒 Restricted access")
-#         st.text_input("Username", key="username")
-#         st.text_input("Password", type="password", key="password")
-#         st.button("Log in", on_click=password_entered)
-#         return False
-#
-#     elif not st.session_state["password_correct"]:
-#         st.title("🔒 Restricted access")
-#         st.text_input("Username", key="username")
-#         st.text_input("Password", type="password", key="password")
-#         st.button("Accedi", on_click=password_entered)
-#         st.error("⛔️ Incorrect username or password")
-#         return False
-#
-#     else:
-#         return True
-#
-#if not check_password():
-#     st.stop()
+st.set_page_config(page_title="SHIELD Multi-Scale Heliospheric Model", layout="wide")
 
 # ===============================
-# == 2. MATHEMATICAL FUNCTIONS ==
+# == 1. MATHEMATICAL FUNCTIONS ==
 # ===============================
-
-def apply_sensor_transfer_function(data, dt, cutoff_hz, noise_sigma, adc_bits, full_scale_range, seed):
-    """Physical and acquisition limits of the sensor"""
-    # 1. Low-pass filter (bandwidth limitation)
-    nyquist = 0.5 / dt
-    if 0 < cutoff_hz < nyquist:
-        b, a = signal.butter(4, cutoff_hz / nyquist, btype='low')
-        data_filtered = signal.filtfilt(b, a, data)
-    else:
-        data_filtered = np.copy(data)
-
-    # 2. Electronic noise (white noise)
-    rng = np.random.RandomState(seed)
-    data_noisy = data_filtered + rng.normal(0, noise_sigma, len(data))
-
-    # 3. Analog-to-Digital Converter (ADS) quantization
-    q_step = (2 * full_scale_range) / (2**adc_bits)
-
-    # 4. Saturation at the sensor physical limits (phased digitization)
-    data_clipped = np.clip(data_noisy, -full_scale_range, full_scale_range)
-    data_acquired = np.round(data_clipped / q_step) * q_step
-
-    return data_acquired
-
-def generate_sep_profile(t_array, dt, cme_launch_idx, shock_idx, delay_hours, f_bg, f_prompt, f_sep, decay_hours, sep_width_upstream, sep_width_downstream):
-    """Physical flux profile of a Solar Energetic Particle (SEP) event for a given energy channel"""
-    flux = np.ones_like(t_array) * f_bg
-
-    time_h = t_array * dt / 3600.0
-    t_launch_h = cme_launch_idx * dt / 3600.0
-    t_arrival_h = t_launch_h + delay_hours
-
-    mask_sep = time_h >= t_arrival_h
-
-    if np.any(mask_sep):
-        t_since_arrival = time_h[mask_sep] - t_arrival_h
-
-    # 1. Prompt Peak (flare acceleration)
-    # Fast rise and exponential decay
-    if np.any(mask_sep):
-        t_since_arrival = time_h[mask_sep] - t_arrival_h
-        flux[mask_sep] += f_prompt * np.exp(-t_since_arrival / decay_hours)
-
-    # 2. SEP peak (local shock acceleration)
-    if shock_idx > 0:
-        t_shock_h = shock_idx * dt / 3600.0
-        t_diff = time_h - t_shock_h
-
-        flux += f_sep * np.where(t_diff < 0, np.exp(t_diff / sep_width_upstream), np.exp(-t_diff / sep_width_downstream))
-
-    return flux
-
-def apply_epd_hardware(real_flux, dt, geometric_factor, dead_time_sec, seed):
-    """Hardware limits of the particle detector (Poisson noise and dead time)"""
-    rng = np.random.RandomState(seed)
-
-    # 1. Real flux -> Expected counts
-    expected_counts = real_flux * geometric_factor * dt
-
-    # 2. Detection quantum noise (Poisson distribution)
-    expected_counts = np.clip(expected_counts, a_min=0, a_max=None)
-    measured_counts = rng.poisson(expected_counts)
-
-    # 3. Dead-time saturation (Paralyzable model)
-    true_rate = measured_counts / dt
-    obs_rate = true_rate * np.exp(-true_rate * dead_time_sec)
-
-    # 4. Conversion to measured flux
-    acquired_flux = obs_rate / geometric_factor
-
-    return acquired_flux
 
 def generate_p_model(n_points, p, seed):
     """Intermittency function (p-model)"""
@@ -177,65 +66,6 @@ def shape_component(n_points, dt, f_break, p_param, variance, seed, pos_freqs, h
     comp_time = comp_time * (np.sqrt(variance) / np.std(comp_time))
 
     return comp_time - np.mean(comp_time)
-
-def interpolate_gaps(arr, mask):
-    """Linear interpolation for recovering time gaps and NaNs"""
-    valid_idx = np.where(~mask)[0]
-    if len(valid_idx) == 0: return arr
-    interp_arr = np.copy(arr)
-    missing_idx = np.where(mask)[0]
-    interp_arr[mask] = np.interp(missing_idx, valid_idx, arr[valid_idx])
-
-    return interp_arr
-
-def calculate_magnetic_helicity(by_signal, bz_signal, dt_sec, v_sw_avg_km_s, small_scale_h=4.0, large_scale_h=64.0):
-    """Compute the magnetic helicity spectrogram and its average across the scales (requires the waveletFunctions.py library)"""
-    # Wavelet parameters
-    dj = 0.125
-    pad = 1
-    mother = 'PAUL'
-    sec_per_hour = 3600.0
-
-    s0 = small_scale_h * sec_per_hour
-    s1 = large_scale_h * sec_per_hour
-    J = int(np.log2(s1 / s0) / dj)
-
-    n_pts = len(by_signal)
-
-    # 1. Wavelet transform calculation
-    wave_by, period, scale, coi = wavelet(by_signal, dt_sec, pad, dj, s0, J, mother)
-    wave_bz, period, scale, coi = wavelet(bz_signal, dt_sec, pad, dj, s0, J, mother)
-
-    wave_by *= np.sqrt(2.0 * dt_sec)
-    wave_bz *= np.sqrt(2.0 * dt_sec)
-
-    # 2. Magnetic helicity spectrogram
-    hm = 2.0 * np.imag(wave_bz * np.conj(wave_by))
-
-    v_sw_avg_m_s = v_sw_avg_km_s * 1e3
-    scale_mat = np.tile(scale, (n_pts, 1)).T
-    hm = hm * scale_mat * v_sw_avg_m_s / (2.0 * np.pi)
-
-    # 3. Compensation
-    gws_hm = np.sum(np.abs(hm), axis=1) / n_pts
-    gws_hm = np.clip(gws_hm, a_min=1e-15, a_max=None)
-    hm = hm / gws_hm[:, None]
-
-    # 4. Scale-averaged magnetic helicity
-    scale_h = scale / sec_per_hour
-    where_scale = np.where((scale_h >= small_scale_h) & (scale_h <= large_scale_h))[0]
-
-    scale_avg_hm = np.zeros(n_pts)
-    if len(where_scale) > 0:
-        for i in range(n_pts):
-            dummy = hm[where_scale, i]
-
-            try:
-                scale_avg_hm[i] = np.trapezoid(dummy, scale_h[where_scale]) / (large_scale_h - small_scale_h)
-            except AttributeError:
-                scale_avg_hm[i] = np.trapz(dummy, scale_h[where_scale]) / (large_scale_h - small_scale_h)
-
-    return hm, scale_avg_hm, scale_h
 
 def calculate_probe_metrics(dt, n_points, b, bz, vx, vz, v, n_density, t_temperature, magnetic_compressibility, cme_mask, r_au, flux_rope, gamma):
     """Physical metrics for each SHIELD probe, including the DBM for the prediction of the transit time to Earth (1 au)"""
@@ -304,51 +134,8 @@ def calculate_probe_metrics(dt, n_points, b, bz, vx, vz, v, n_density, t_tempera
 
     return metrics_dict
 
-def cme_direction_estimate(time_h, helicity_data, r_probes, lon_probes):
-    """Estimate of the CME propagation direction (in degrees) using the delay between the peaks of magnetic helicity on multiple SHIELD probes"""
-    valid_probes_idx = list(range(len(r_probes)))
-
-    # At least 3 probes (not aligned) are needed to solve the system in 2D
-    if len(valid_probes_idx) < 3:
-        return None, None
-
-    t_peaks = []
-    x_valid = []
-    y_valid = []
-
-    for i in valid_probes_idx:
-        # 1. Magnetic elicity peaks
-        idx_peak = np.argmax(np.abs(helicity_data[i]))
-        t_peaks.append(time_h[idx_peak])
-
-        # 2. Conversion to Cartesian coordinates
-        lon_rad = np.radians(lon_probes[i])
-        x_valid.append(r_probes[i] * np.cos(lon_rad))
-        y_valid.append(r_probes[i] * np.sin(lon_rad))
-
-    t_peaks = np.array(t_peaks)
-    x_valid = np.array(x_valid)
-    y_valid = np.array(y_valid)
-
-    # 3. Setting up the linear system
-    dx = x_valid[1:] - x_valid[0]
-    dy = y_valid[1:] - y_valid[0]
-    dt = t_peaks[1:] - t_peaks[0]
-
-    A = np.column_stack((dx, dy))
-
-    # 4. Least squares minimization
-    S, _, rank, _ = np.linalg.lstsq(A, dt, rcond=None)
-    Sx, Sy = S[0], S[1]
-
-    # 4. Estimated CME axis
-    phi_est_rad = np.arctan2(Sy, Sx)
-    phi_est_deg = np.degrees(phi_est_rad) % 360
-
-    return t_peaks, phi_est_deg
-
 # =======================
-# == 3. USER INTERFACE ==
+# == 2. USER INTERFACE ==
 # =======================
 
 # Orbital data Loading
@@ -470,54 +257,6 @@ with st.sidebar.expander("〰️ Heliospheric Current Sheet (HCS) @ 1 au", expan
     hps_density_peak = st.number_input("Heliospheric Plasma Sheet (HPS) density peak [cm⁻³]", value=15.0, help="Maximum plasma density peak that typically characteristic of HPS")
     hps_temp_dip = st.slider("HPS temperature dip (fraction)", 0.1, 0.9, 0.5, help="Temperature reduction at the center of the HPS corresponding to the density increase (for pressure balance)")
 
-# Expander: SEP profile
-with st.sidebar.expander("☄️ Solar Energetic Particle (SEP)", expanded=False):
-    st.markdown("**Particle propagation**")
-    epd_turb = st.slider("SEP turbulence variance", 0.0, 2.0, 0.4, step=0.1, help="Level of log-normal turbulent modulation (pitch-angle scattering) applied to the physical flux")
-
-    st.markdown("**High Energy (HE) channel (e.g., >50 MeV)**")
-    epd_he_beta = st.number_input("HE particle speed [fraction of c]", value=0.30, step=0.05, help="High-energy particle speed as a fraction of the speed of light")
-    epd_he_bg = st.number_input("HE background flux", value=0.1, step=0.01, help="Baseline flux for high-energy particles")
-    epd_he_peak = st.number_input("HE prompt peak flux", value=1e3, step=1e2, format="%.1e", help="Maximum intensity of the highly energetic prompt peak")
-    epd_he_decay = st.number_input("HE prompt peak decay time [h]", value=10.0, step=1.0, help="Exponential decay time for the high-energy peak")
-
-    st.markdown("**Low Energy (LE) channel (e.g., >10 MeV)**")
-    epd_le_beta = st.number_input("LE particle speed [fraction of c]", value=0.05, step=0.01, help="Low-energy particle speed as a fraction of the speed of light")
-    epd_le_bg = st.number_input("LE background flux", value=1.0, step=0.1, help="Baseline flux for low-energy particles")
-    epd_le_peak = st.number_input("LE prompt peak flux", value=1e4, step=1e3, format="%.1e", help="Maximum intensity of the low-energy prompt peak")
-    epd_le_sep = st.number_input("LE SEP peak flux (at shock)", value=5e3, step=1e2, format="%.1e", help="Local flux peak accelerated by the CME-driven shock wave")
-    epd_le_decay = st.number_input("LE prompt peak decay time [h]", value=15.0, step=1.0, help="Exponential decay time for the low-energy prompt peak")
-    epd_le_sep_rise = st.number_input("LE SEP peak rise time [h]", value=1.5, step=0.1, min_value=0.1, help="Exponential rise time for the Local flux peak accelerated by the CME-driven shock wave")
-    epd_le_sep_decay = st.number_input("LE SEP peak decay time [h]", value=4.0, step=0.1, min_value=0.1, help="Exponential decay time for the Local flux peak accelerated by the CME-driven shock wave")
-
-# Expander: instruments specifications
-with st.sidebar.expander("🎛️ Instruments specifications", expanded=False):
-    st.markdown("**Magnetometer**")
-    mag_adc = st.slider("ADC resolution [bits]", 8, 24, 16, step=2, help="Analog-to-digital converter resolution (e.g., 16-bit)")
-    mag_noise = st.number_input("Noise magnetic field [nT]", value=0.015, format="%.3f", help="Intrinsic noise level of the electronics (1-sigma)")
-    mag_cutoff = st.number_input("Cutoff frequency [Hz]", value=2.0, help="Cutoff frequency of the low-pass anti-aliasing filter")
-    mag_fsr = st.number_input("Full scale range [nT]", value=200.0, help="Full scale of the sensor (maximum measurable range in +/-)")
-
-    st.markdown("**Solar wind plasma sensor**")
-    swa_adc = st.slider("ADC resolution [bits]", 8, 24, 12, step=2, help="Analog-to-digital converter resolution (e.g., 16-bit)")
-    swa_cutoff = st.number_input("Cutoff frequency [Hz]", value=0.5, help="Cutoff frequency of the low-pass anti-aliasing filter")
-    swa_noise_v = st.number_input("Noise velocity [km/s]", value=2.0, help="Intrinsic noise level of the electronics (1-sigma)")
-    swa_noise_n = st.number_input("Density noise [cm⁻³]", value=0.5, help="Intrinsic noise level of the electronics (1-sigma)")
-    swa_noise_t = st.number_input("Temperature noise [K]", value=10000.0, help="Intrinsic noise level of the electronics (1-sigma)")
-    swa_fsr_v = st.number_input("Full scale range (velocity) [km/s]", value=2000.0, help="Full scale of the sensor (maximum measurable range in +/-)")
-    swa_fsr_n = st.number_input("Full scale range (density) [cm⁻³]", value=200.0, help="Full scale of the sensor (maximum measurable range in +/-)")
-    swa_fsr_t = st.number_input("Full scale range (temperature) [K]", value=2.0e6, format="%.1e", help="Full scale of the sensor (maximum measurable range in +/-)")
-
-    st.markdown("**Energetic particle detector**")
-    epd_gf = st.number_input("Geometric factor [cm² sr]", value=1.5, help="Geometric factor that converts the physical flux into counts per second")
-    epd_deadtime = st.number_input("Dead time [μs]", value=10.0, help="Electronics dead time (causes saturation at high flux levels)") * 1e-6
-
-# Expander: Telemetry gaps
-with st.sidebar.expander("📡 Telemetry & downlink gaps", expanded=False):
-    nan_percentage = st.slider("Random telemetry losses [%]", 0.0, 20.0, 2.0, step=0.5, help="Percentage of individually lost data packets converted to NaN in the downlink")
-    num_holes = st.number_input("Number of continuous data gaps", min_value=0, max_value=50, value=3, help="Number of prolonged telemetry blackouts (continuous gaps) inserted randomly")
-    hole_width_pts = st.number_input("Width of continuous gaps [# points]", min_value=10, max_value=1000, value=100, help="Length in number of points of each signal telemetry blackout")
-
 # Dynamic Dictionary
 cfg = {
     'probe': {'r_au': r_probes, 'phi_probe_deg': lon_probes, 'lambda_probe_deg': [0.0] * num_probes},
@@ -536,22 +275,11 @@ cfg = {
         'cme_sheath_n_scale': cme_sheath_n_scale, 'cme_sheath_t_scale': cme_sheath_t_scale, 'cme_sheath_t_fluct_scale': cme_sheath_t_fluct_scale, 'cme_sheath_v_par_scale': cme_sheath_v_par_scale, 'cme_sheath_v_perp_scale': cme_sheath_v_perp_scale,
         'lambda_cme_deg': lambda_cme_deg, 'phi_cme_deg': phi_cme_deg, 'half_width_cme_deg': half_width_cme_deg
     },
-    'hcs': {'hcs_width_pts': hcs_width_pts, 'hps_density_peak': hps_density_peak, 'hps_temp_dip': hps_temp_dip},
-    'epd': {
-        'turb_variance': epd_turb,
-        'he_beta': epd_he_beta, 'he_bg': epd_he_bg, 'he_peak': epd_he_peak, 'he_decay': epd_he_decay,
-        'le_beta': epd_le_beta, 'le_bg': epd_le_bg, 'le_peak': epd_le_peak, 'le_sep': epd_le_sep, 'le_decay': epd_le_decay, 'epd_le_sep_rise': epd_le_sep_rise, 'epd_le_sep_decay': epd_le_sep_decay
-    },
-    'instruments': {
-        'mag_adc': mag_adc, 'mag_noise': mag_noise, 'mag_cutoff': mag_cutoff, 'mag_fsr': mag_fsr,
-        'swa_adc': swa_adc, 'swa_cutoff': swa_cutoff, 'swa_noise_v': swa_noise_v, 'swa_noise_n': swa_noise_n, 'swa_noise_t': swa_noise_t, 'swa_fsr_v': swa_fsr_v, 'swa_fsr_n': swa_fsr_n, 'swa_fsr_t': swa_fsr_t,
-        'epd_gf': epd_gf, 'epd_deadtime': epd_deadtime
-    },
-    'telemetry': {'nan_percentage': nan_percentage, 'num_holes': num_holes, 'hole_width_pts': hole_width_pts}
+    'hcs': {'hcs_width_pts': hcs_width_pts, 'hps_density_peak': hps_density_peak, 'hps_temp_dip': hps_temp_dip}
 }
 
 # =============================
-# == 4. COMPUTATIONAL ENGINE ==
+# == 3. COMPUTATIONAL ENGINE ==
 # =============================
 
 def run_simulation(cfg):
@@ -601,7 +329,6 @@ def run_simulation(cfg):
     cme_bounds_probes = []
     hcs_time_probes = []
     sheath_bounds_probes = []
-    epd_shock_idx_probes = []
     vx_probes = []
     vy_probes = []
     vz_probes = []
@@ -612,42 +339,6 @@ def run_simulation(cfg):
     by_probes = []
     bz_probes = []
     b_probes = []
-    flux_he_probes = []
-    flux_le_probes = []
-    vx_acq_probes = []
-    vy_acq_probes = []
-    vz_acq_probes = []
-    v_sw_acq_probes = []
-    n_density_acq_probes = []
-    t_temperature_acq_probes = []
-    bx_acq_probes = []
-    by_acq_probes = []
-    bz_acq_probes = []
-    b_acq_probes = []
-    flux_he_acq_probes = []
-    flux_le_acq_probes = []
-    vx_dl_probes = []
-    vy_dl_probes = []
-    vz_dl_probes = []
-    v_sw_dl_probes = []
-    n_density_dl_probes = []
-    t_temperature_dl_probes = []
-    bx_dl_probes = []
-    by_dl_probes = []
-    bz_dl_probes = []
-    b_dl_probes = []
-    flux_he_dl_probes = []
-    flux_le_dl_probes = []
-    vx_interp_probes = []
-    vy_interp_probes = []
-    vz_interp_probes = []
-    v_sw_interp_probes = []
-    n_density_interp_probes = []
-    t_temperature_interp_probes = []
-    bx_interp_probes = []
-    by_interp_probes = []
-    bz_interp_probes = []
-    b_interp_probes = []
 
     psd_com_b_probes = []
     psd_dir_b_probes = []
@@ -659,16 +350,6 @@ def run_simulation(cfg):
     flatness_v_probes = []
     flatness_rho_probes = []
     flatness_t_probes = []
-    psd_com_b_dl_probes = []
-    psd_dir_b_dl_probes = []
-    psd_dir_v_dl_probes = []
-    psd_rho_dl_probes = []
-    psd_t_dl_probes = []
-    mag_comp_dl_probes = []
-    flatness_b_dl_probes = []
-    flatness_v_dl_probes = []
-    flatness_rho_dl_probes = []
-    flatness_t_dl_probes = []
 
     y_ref_b_53_probes = []
     y_ref_b_1_probes = []
@@ -678,20 +359,6 @@ def run_simulation(cfg):
     y_ref_rho_1_probes = []
     y_ref_t_53_probes = []
     y_ref_t_1_probes = []
-    y_ref_b_53_dl_probes = []
-    y_ref_b_1_dl_probes = []
-    y_ref_v_53_dl_probes = []
-    y_ref_v_1_dl_probes = []
-    y_ref_rho_53_dl_probes = []
-    y_ref_rho_1_dl_probes = []
-    y_ref_t_53_dl_probes = []
-    y_ref_t_1_dl_probes = []
-
-    hm_probes = []
-    scale_avg_hm_probes = []
-    hm_dl_probes = []
-    scale_avg_hm_dl_probes = []
-    scale_h_wavelet = None
 
     metrics_list_probes = []
 
@@ -806,7 +473,6 @@ def run_simulation(cfg):
         cme_bounds_h_i = None
         hcs_time_h_i = None
         sheath_bounds_h_i = None
-        epd_shock_idx_i = -1
 
         r_au_i = r_probes[i]
         lon_rad_i = np.radians(lon_probes[i])
@@ -1000,7 +666,6 @@ def run_simulation(cfg):
             gap_sec_i = (cme_cfg['gap_shock_cme_hours'] * 3600.0) * r_au_i
             shock_cme_time_sec_i = cme_start_sec_i - gap_sec_i
             shock_cme_idx_i = int(shock_cme_time_sec_i / dt)
-            epd_shock_idx_i = shock_cme_idx_i
 
             # 2. Global topological operators C^\infty
             # Sheath (from shock_cme_idx_i to cme_start_idx_i)
@@ -1124,103 +789,6 @@ def run_simulation(cfg):
         n_density_i = np.clip(n_profile_i + d_rho_fluct_i, a_min=0.1, a_max=None)
         t_temperature_i = np.clip(t_profile_i + d_t_fluct_i, a_min=1000.0, a_max=None)
 
-        # Solar Energetic Particles (SEPs) on the SHIELD probes
-        epd_cfg = cfg['epd']
-        c_km_s = 299792.458
-
-        if cfg['flags']['flux_rope'].lower() == 'y':
-            # 1. Path length (Parker's spiral)
-            v_mean_i = np.mean(v_sw_profile_i)
-            a_i = bg['omega_sun'] / v_mean_i
-            r_km_i = r_au_i * au_to_km
-            path_length_km_i = 0.5 * r_km_i * np.sqrt(1.0 + (a_i * r_km_i)**2) + (0.5 / a_i) * np.arcsinh(a_i * r_km_i)
-
-            # 2. SEP travel times
-            he_delay_hours_i = (path_length_km_i / (epd_cfg['he_beta'] * c_km_s)) / 3600.0
-            le_delay_hours_i = (path_length_km_i / (epd_cfg['le_beta'] * c_km_s)) / 3600.0
-
-            # 3. Radial flux attenuation
-            he_peak_local_i = epd_cfg['he_peak'] * scale_r2_i
-            le_peak_local_i = epd_cfg['le_peak'] * scale_r2_i
-
-            # SEP peak at the shock front on the SHIELD probes
-            le_sep_local_i = epd_cfg['le_sep'] * scale_r2_i * ((cr_shock_cme_i - 1.0) / 2.0)
-
-            # 4. Real flux
-            flux_he_real_i = generate_sep_profile(t_array, dt, cme_launch_idx_global, epd_shock_idx_i, he_delay_hours_i, epd_cfg['he_bg'], he_peak_local_i, 0.0, epd_cfg['he_decay'], epd_cfg['epd_le_sep_rise'], epd_cfg['epd_le_sep_decay'])
-            flux_le_real_i = generate_sep_profile(t_array, dt, cme_launch_idx_global, epd_shock_idx_i, le_delay_hours_i, epd_cfg['le_bg'], le_peak_local_i, le_sep_local_i, epd_cfg['le_decay'], epd_cfg['epd_le_sep_rise'], epd_cfg['epd_le_sep_decay'])
-
-            # 5. Turbulent flux modulation
-            sep_turb_he_i = shape_component(n_points, dt, f_break, p_param, epd_cfg['turb_variance'], base_seed_i + 28, pos_freqs, 1)
-            sep_turb_le_i = shape_component(n_points, dt, f_break, p_param, epd_cfg['turb_variance'], base_seed_i + 29, pos_freqs, 1)
-
-            flux_he_i = flux_he_real_i * np.exp(sep_turb_he_i)
-            flux_le_i = flux_le_real_i * np.exp(sep_turb_le_i)
-        else:
-            flux_he_i = np.ones(n_points) * epd_cfg['he_bg']
-            flux_le_i = np.ones(n_points) * epd_cfg['le_bg']
-
-        # Sensor acquisition (transfer functions)
-        inst = cfg['instruments']
-
-        # Magnetometer sensor
-        bx_acq_i = apply_sensor_transfer_function(bx_i, dt, inst['mag_cutoff'], inst['mag_noise'], inst['mag_adc'], inst['mag_fsr'], base_seed_i + 30)
-        by_acq_i = apply_sensor_transfer_function(by_i, dt, inst['mag_cutoff'], inst['mag_noise'], inst['mag_adc'], inst['mag_fsr'], base_seed_i + 31)
-        bz_acq_i = apply_sensor_transfer_function(bz_i, dt, inst['mag_cutoff'], inst['mag_noise'], inst['mag_adc'], inst['mag_fsr'], base_seed_i + 32)
-
-        # Solar wind plasma sensor
-        vx_acq_i = apply_sensor_transfer_function(vx_i, dt, inst['swa_cutoff'], inst['swa_noise_v'], inst['swa_adc'], inst['swa_fsr_v'], base_seed_i + 33)
-        vy_acq_i = apply_sensor_transfer_function(vy_i, dt, inst['swa_cutoff'], inst['swa_noise_v'], inst['swa_adc'], inst['swa_fsr_v'], base_seed_i + 34)
-        vz_acq_i = apply_sensor_transfer_function(vz_i, dt, inst['swa_cutoff'], inst['swa_noise_v'], inst['swa_adc'], inst['swa_fsr_v'], base_seed_i + 35)
-
-        n_acq_i = apply_sensor_transfer_function(n_density_i, dt, inst['swa_cutoff'], inst['swa_noise_n'], inst['swa_adc'], inst['swa_fsr_n'], base_seed_i + 36)
-        n_acq_i = np.clip(n_acq_i, a_min=0.1, a_max=None)
-
-        t_acq_i = apply_sensor_transfer_function(t_temperature_i, dt, inst['swa_cutoff'], inst['swa_noise_t'], inst['swa_adc'], inst['swa_fsr_t'], base_seed_i + 37)
-        t_acq_i = np.clip(t_acq_i, a_min=1000.0, a_max=None)
-
-        # Energetic particle detector
-        flux_he_acq_i = apply_epd_hardware(flux_he_i, dt, inst['epd_gf'], inst['epd_deadtime'], base_seed_i + 38)
-        flux_le_acq_i = apply_epd_hardware(flux_le_i, dt, inst['epd_gf'], inst['epd_deadtime'], base_seed_i + 39)
-
-        # Telemetry gaps & downling simulation
-        gap_mask_i = np.zeros(n_points, dtype=bool)
-        rng_gaps_i = np.random.RandomState(base_seed_i + 40)
-
-        # 1. Random NaNs
-        num_nans = int((cfg['telemetry']['nan_percentage'] / 100.0) * n_points)
-        nan_indices_i = rng_gaps_i.choice(n_points, num_nans, replace=False)
-        gap_mask_i[nan_indices_i] = True
-
-        # 2. Continuous gaps
-        for _ in range(cfg['telemetry']['num_holes']):
-            hole_start_i = rng_gaps_i.randint(0, max(1, n_points - cfg['telemetry']['hole_width_pts']))
-            gap_mask_i[hole_start_i : hole_start_i + cfg['telemetry']['hole_width_pts']] = True
-
-        # Creating "Downlink" time series by inserting NaN values
-        vx_dl_i = np.where(gap_mask_i, np.nan, vx_acq_i)
-        vy_dl_i = np.where(gap_mask_i, np.nan, vy_acq_i)
-        vz_dl_i = np.where(gap_mask_i, np.nan, vz_acq_i)
-        n_dl_i = np.where(gap_mask_i, np.nan, n_acq_i)
-        t_dl_i = np.where(gap_mask_i, np.nan, t_acq_i)
-        bx_dl_i = np.where(gap_mask_i, np.nan, bx_acq_i)
-        by_dl_i = np.where(gap_mask_i, np.nan, by_acq_i)
-        bz_dl_i = np.where(gap_mask_i, np.nan, bz_acq_i)
-        flux_he_dl_i = np.where(gap_mask_i, np.nan, flux_he_acq_i)
-        flux_le_dl_i = np.where(gap_mask_i, np.nan, flux_le_acq_i)
-
-        # Linear interpolation for recovering time gaps and NaNs
-        vx_interp_i = interpolate_gaps(vx_dl_i, gap_mask_i)
-        vy_interp_i = interpolate_gaps(vy_dl_i, gap_mask_i)
-        vz_interp_i = interpolate_gaps(vz_dl_i, gap_mask_i)
-        v_interp_i = interpolate_gaps(np.sqrt(vx_dl_i**2 + vy_dl_i**2 + vz_dl_i**2), gap_mask_i)
-        n_interp_i = interpolate_gaps(n_dl_i, gap_mask_i)
-        t_interp_i = interpolate_gaps(t_dl_i, gap_mask_i)
-        bx_interp_i = interpolate_gaps(bx_dl_i, gap_mask_i)
-        by_interp_i = interpolate_gaps(by_dl_i, gap_mask_i)
-        bz_interp_i = interpolate_gaps(bz_dl_i, gap_mask_i)
-        b_interp_i = interpolate_gaps(np.sqrt(bx_dl_i**2 + by_dl_i**2 + bz_dl_i**2), gap_mask_i)
-
         # Power Spectral Density (PSD)
         fft_b_i = norm_fft(np.sqrt(bx_i**2 + by_i**2 + bz_i**2))
         fft_bx_i = norm_fft(bx_i)
@@ -1256,50 +824,11 @@ def run_simulation(cfg):
 
         magnetic_compressibility_i = psd_com_b_i / psd_dir_b_i
 
-        fft_b_dl_i = norm_fft(b_interp_i)
-        fft_bx_dl_i = norm_fft(bx_interp_i)
-        fft_by_dl_i = norm_fft(by_interp_i)
-        fft_bz_dl_i = norm_fft(bz_interp_i)
-        fft_vx_dl_i = norm_fft(vx_interp_i)
-        fft_vy_dl_i = norm_fft(vy_interp_i)
-        fft_vz_dl_i = norm_fft(vz_interp_i)
-        fft_rho_dl_i = norm_fft(n_interp_i)
-        fft_t_dl_i = norm_fft(t_interp_i)
-
-        psd_com_b_dl_i = (np.abs(fft_b_dl_i[1:n_half])**2) * 2.0 * dt * n_points
-        psd_dir_b_dl_i = (np.abs(fft_bx_dl_i[1:n_half])**2 + np.abs(fft_by_dl_i[1:n_half])**2 + np.abs(fft_bz_dl_i[1:n_half])**2) * 2.0 * dt * n_points
-        psd_dir_v_dl_i = (np.abs(fft_vx_dl_i[1:n_half])**2 + np.abs(fft_vy_dl_i[1:n_half])**2 + np.abs(fft_vz_dl_i[1:n_half])**2) * 2.0 * dt * n_points
-        psd_rho_dl_i = (np.abs(fft_rho_dl_i[1:n_half])**2) * 2.0 * dt * n_points
-        psd_t_dl_i = (np.abs(fft_t_dl_i[1:n_half])**2) * 2.0 * dt * n_points
-
-        scale_b_dl_i = np.mean(psd_dir_b_dl_i[idx_break:window_end]) / np.mean(y_ref_53[idx_break:window_end])
-        y_ref_b_53_dl_i = y_ref_53 * scale_b_dl_i
-        y_ref_b_1_dl_i = y_ref_1 * scale_b_dl_i * (f_break**(-2.0/3.0))
-
-        scale_v_dl_i = np.mean(psd_dir_v_dl_i[idx_break:window_end]) / np.mean(y_ref_53[idx_break:window_end])
-        y_ref_v_53_dl_i = y_ref_53 * scale_v_dl_i
-        y_ref_v_1_dl_i = y_ref_1 * scale_v_dl_i * (f_break**(-2.0/3.0))
-
-        scale_rho_dl_i = np.mean(psd_rho_dl_i[idx_break:window_end]) / np.mean(y_ref_53[idx_break:window_end])
-        y_ref_rho_53_dl_i = y_ref_53 * scale_rho_dl_i
-        y_ref_rho_1_dl_i = y_ref_1 * scale_rho_dl_i * (f_break**(-2.0/3.0))
-
-        scale_t_dl_i = np.mean(psd_t_dl_i[idx_break:window_end]) / np.mean(y_ref_53[idx_break:window_end])
-        y_ref_t_53_dl_i = y_ref_53 * scale_t_dl_i
-        y_ref_t_1_dl_i = y_ref_1 * scale_t_dl_i * (f_break**(-2.0/3.0))
-
-        magnetic_compressibility_dl_i = psd_com_b_dl_i / psd_dir_b_dl_i
-
         # Flatness (intermittency)
         flatness_b_i = np.zeros(n_tau)
         flatness_v_i = np.zeros(n_tau)
         flatness_rho_i = np.zeros(n_tau)
         flatness_t_i = np.zeros(n_tau)
-
-        flatness_b_dl_i = np.zeros(n_tau)
-        flatness_v_dl_i = np.zeros(n_tau)
-        flatness_rho_dl_i = np.zeros(n_tau)
-        flatness_t_dl_i = np.zeros(n_tau)
 
         for k in range(n_tau):
             tk = int(tau[k])
@@ -1309,37 +838,19 @@ def run_simulation(cfg):
             d_rho_i = n_density_i[tk:] - n_density_i[:-tk]
             d_t_i = t_temperature_i[tk:] - t_temperature_i[:-tk]
 
-            db_dl_i = b_interp_i[tk:] - b_interp_i[:-tk]
-            dv_dl_i = v_interp_i[tk:] - v_interp_i[:-tk]
-            d_rho_dl_i = n_interp_i[tk:] - n_interp_i[:-tk]
-            d_t_dl_i = t_interp_i[tk:] - t_interp_i[:-tk]
-
             flatness_b_i[k] = np.mean(np.abs(db_i)**4) / (np.mean(np.abs(db_i)**2)**2) if np.mean(np.abs(db_i)**2) > 0 else np.nan
             flatness_v_i[k] = np.mean(np.abs(dv_i)**4) / (np.mean(np.abs(dv_i)**2)**2) if np.mean(np.abs(dv_i)**2) > 0 else np.nan
             flatness_rho_i[k] = np.mean(np.abs(d_rho_i)**4) / (np.mean(np.abs(d_rho_i)**2)**2) if np.mean(np.abs(d_rho_i)**2) > 0 else np.nan
             flatness_t_i[k] = np.mean(np.abs(d_t_i)**4) / (np.mean(np.abs(d_t_i)**2)**2) if np.mean(np.abs(d_t_i)**2) > 0 else np.nan
 
-            flatness_b_dl_i[k] = np.mean(np.abs(db_dl_i)**4) / (np.mean(np.abs(db_dl_i)**2)**2) if np.mean(np.abs(db_dl_i)**2) > 0 else np.nan
-            flatness_v_dl_i[k] = np.mean(np.abs(dv_dl_i)**4) / (np.mean(np.abs(dv_dl_i)**2)**2) if np.mean(np.abs(dv_dl_i)**2) > 0 else np.nan
-            flatness_rho_dl_i[k] = np.mean(np.abs(d_rho_dl_i)**4) / (np.mean(np.abs(d_rho_dl_i)**2)**2) if np.mean(np.abs(d_rho_dl_i)**2) > 0 else np.nan
-            flatness_t_dl_i[k] = np.mean(np.abs(d_t_dl_i)**4) / (np.mean(np.abs(d_t_dl_i)**2)**2) if np.mean(np.abs(d_t_dl_i)**2) > 0 else np.nan
-
-        # Magnetic helicity spectrogram
-        v_sw_avg_i = np.mean(np.sqrt(vx_i**2 + vy_i**2 + vz_i**2))
-        hm_i, scale_avg_hm_i, scale_h_wavelet = calculate_magnetic_helicity(by_i, bz_i, dt, v_sw_avg_i)
-
-        v_sw_avg_dl_i = np.nanmean(v_interp_i)
-        hm_dl_i, scale_avg_hm_dl_i, _ = calculate_magnetic_helicity(by_interp_i, bz_interp_i, dt, v_sw_avg_dl_i)
-
         # Physical metrics
-        metrics_i = calculate_probe_metrics(dt, n_points, np.sqrt(bx_i**2 + by_i**2 + bz_i**2), bz_i, vx_interp_i, vz_i, np.sqrt(vx_i**2 + vy_i**2 + vz_i**2), n_density_i, t_temperature_i, magnetic_compressibility_i, cme_mask_i, r_au_i, flg['flux_rope'], gamma)
+        metrics_i = calculate_probe_metrics(dt, n_points, np.sqrt(bx_i**2 + by_i**2 + bz_i**2), bz_i, vx_i, vz_i, np.sqrt(vx_i**2 + vy_i**2 + vz_i**2), n_density_i, t_temperature_i, magnetic_compressibility_i, cme_mask_i, r_au_i, flg['flux_rope'], gamma)
 
         # Saving time series
         cme_mask_probes.append(cme_mask_i)
         cme_bounds_probes.append(cme_bounds_h_i)
         hcs_time_probes.append(hcs_time_h_i)
         sheath_bounds_probes.append(sheath_bounds_h_i)
-        epd_shock_idx_probes.append(epd_shock_idx_i)
 
         vx_probes.append(vx_i)
         vy_probes.append(vy_i)
@@ -1351,42 +862,6 @@ def run_simulation(cfg):
         by_probes.append(by_i)
         bz_probes.append(bz_i)
         b_probes.append(np.sqrt(bx_i**2 + by_i**2 + bz_i**2))
-        flux_he_probes.append(flux_he_i)
-        flux_le_probes.append(flux_le_i)
-        vx_acq_probes.append(vx_acq_i)
-        vy_acq_probes.append(vy_acq_i)
-        vz_acq_probes.append(vz_acq_i)
-        v_sw_acq_probes.append(np.sqrt(vx_acq_i**2 + vy_acq_i**2 + vz_acq_i**2))
-        n_density_acq_probes.append(n_acq_i)
-        t_temperature_acq_probes.append(t_acq_i)
-        bx_acq_probes.append(bx_acq_i)
-        by_acq_probes.append(by_acq_i)
-        bz_acq_probes.append(bz_acq_i)
-        b_acq_probes.append(np.sqrt(bx_acq_i**2 + by_acq_i**2 + bz_acq_i**2))
-        flux_he_acq_probes.append(flux_he_acq_i)
-        flux_le_acq_probes.append(flux_le_acq_i)
-        vx_dl_probes.append(vx_dl_i)
-        vy_dl_probes.append(vy_dl_i)
-        vz_dl_probes.append(vz_dl_i)
-        v_sw_dl_probes.append(np.sqrt(vx_dl_i**2 + vy_dl_i**2 + vz_dl_i**2))
-        n_density_dl_probes.append(n_dl_i)
-        t_temperature_dl_probes.append(t_dl_i)
-        bx_dl_probes.append(bx_dl_i)
-        by_dl_probes.append(by_dl_i)
-        bz_dl_probes.append(bz_dl_i)
-        b_dl_probes.append(np.sqrt(bx_dl_i**2 + by_dl_i**2 + bz_dl_i**2))
-        flux_he_dl_probes.append(flux_he_dl_i)
-        flux_le_dl_probes.append(flux_le_dl_i)
-        vx_interp_probes.append(vx_interp_i)
-        vy_interp_probes.append(vy_interp_i)
-        vz_interp_probes.append(vz_interp_i)
-        v_sw_interp_probes.append(v_interp_i)
-        n_density_interp_probes.append(n_interp_i)
-        t_temperature_interp_probes.append(t_interp_i)
-        bx_interp_probes.append(bx_interp_i)
-        by_interp_probes.append(by_interp_i)
-        bz_interp_probes.append(bz_interp_i)
-        b_interp_probes.append(b_interp_i)
 
         psd_com_b_probes.append(psd_com_b_i)
         psd_dir_b_probes.append(psd_dir_b_i)
@@ -1398,16 +873,6 @@ def run_simulation(cfg):
         flatness_v_probes.append(flatness_v_i)
         flatness_rho_probes.append(flatness_rho_i)
         flatness_t_probes.append(flatness_t_i)
-        psd_com_b_dl_probes.append(psd_com_b_dl_i)
-        psd_dir_b_dl_probes.append(psd_dir_b_dl_i)
-        psd_dir_v_dl_probes.append(psd_dir_v_dl_i)
-        psd_rho_dl_probes.append(psd_rho_dl_i)
-        psd_t_dl_probes.append(psd_t_dl_i)
-        mag_comp_dl_probes.append(magnetic_compressibility_dl_i)
-        flatness_b_dl_probes.append(flatness_b_dl_i)
-        flatness_v_dl_probes.append(flatness_v_dl_i)
-        flatness_rho_dl_probes.append(flatness_rho_dl_i)
-        flatness_t_dl_probes.append(flatness_t_dl_i)
 
         y_ref_b_53_probes.append(y_ref_b_53_i)
         y_ref_b_1_probes.append(y_ref_b_1_i)
@@ -1417,19 +882,6 @@ def run_simulation(cfg):
         y_ref_rho_1_probes.append(y_ref_rho_1_i)
         y_ref_t_53_probes.append(y_ref_t_53_i)
         y_ref_t_1_probes.append(y_ref_t_1_i)
-        y_ref_b_53_dl_probes.append(y_ref_b_53_dl_i)
-        y_ref_b_1_dl_probes.append(y_ref_b_1_dl_i)
-        y_ref_v_53_dl_probes.append(y_ref_v_53_dl_i)
-        y_ref_v_1_dl_probes.append(y_ref_v_1_dl_i)
-        y_ref_rho_53_dl_probes.append(y_ref_rho_53_dl_i)
-        y_ref_rho_1_dl_probes.append(y_ref_rho_1_dl_i)
-        y_ref_t_53_dl_probes.append(y_ref_t_53_dl_i)
-        y_ref_t_1_dl_probes.append(y_ref_t_1_dl_i)
-
-        hm_probes.append(hm_i)
-        scale_avg_hm_probes.append(scale_avg_hm_i)
-        hm_dl_probes.append(hm_dl_i)
-        scale_avg_hm_dl_probes.append(scale_avg_hm_dl_i)
 
         metrics_list_probes.append(metrics_i)
 
@@ -1438,30 +890,11 @@ def run_simulation(cfg):
         'cme_bounds': np.array(cme_bounds_probes),
         'hcs_time': np.array(hcs_time_probes),
         'sheath_bounds': np.array(sheath_bounds_probes),
-        'epd_shock_idx': np.array(epd_shock_idx_probes),
 
         'bx': np.array(bx_probes), 'by': np.array(by_probes), 'bz': np.array(bz_probes), 'b': np.array(b_probes),
         'vx': np.array(vx_probes), 'vy': np.array(vy_probes), 'vz': np.array(vz_probes), 'v': np.array(v_sw_probes),
         'n_density': np.array(n_density_probes),
         't_temperature': np.array(t_temperature_probes),
-        'flux_he': np.array(flux_he_probes), 'flux_le': np.array(flux_le_probes),
-
-        'bx_acq': np.array(bx_acq_probes), 'by_acq': np.array(by_acq_probes), 'bz_acq': np.array(bz_acq_probes), 'b_acq': np.array(b_acq_probes),
-        'vx_acq': np.array(vx_acq_probes), 'vy_acq': np.array(vy_acq_probes), 'vz_acq': np.array(vz_acq_probes), 'v_acq': np.array(v_sw_acq_probes),
-        'n_density_acq': np.array(n_density_acq_probes),
-        't_temperature_acq': np.array(t_temperature_acq_probes),
-        'flux_he_acq': np.array(flux_he_acq_probes), 'flux_le_acq': np.array(flux_le_acq_probes),
-
-        'bx_dl': np.array(bx_dl_probes), 'by_dl': np.array(by_dl_probes), 'bz_dl': np.array(bz_dl_probes), 'b_dl': np.array(b_dl_probes),
-        'vx_dl': np.array(vx_dl_probes), 'vy_dl': np.array(vy_dl_probes), 'vz_dl': np.array(vz_dl_probes), 'v_dl': np.array(v_sw_dl_probes),
-        'n_density_dl': np.array(n_density_dl_probes),
-        't_temperature_dl': np.array(t_temperature_dl_probes),
-        'flux_he_dl': np.array(flux_he_dl_probes), 'flux_le_dl': np.array(flux_le_dl_probes),
-
-        'bx_interp': np.array(bx_interp_probes), 'by_interp': np.array(by_interp_probes), 'bz_interp': np.array(bz_interp_probes), 'b_interp': np.array(b_interp_probes),
-        'vx_interp': np.array(vx_interp_probes), 'vy_interp': np.array(vy_interp_probes), 'vz_interp': np.array(vz_interp_probes), 'v_interp': np.array(v_sw_interp_probes),
-        'n_density_interp': np.array(n_density_interp_probes),
-        't_temperature_interp': np.array(t_temperature_interp_probes),
 
         'psd_com_b': np.array(psd_com_b_probes),
         'psd_dir_b': np.array(psd_dir_b_probes),
@@ -1470,40 +903,20 @@ def run_simulation(cfg):
         'psd_t': np.array(psd_t_probes),
         'mag_comp': np.array(mag_comp_probes),
 
-        'psd_com_b_dl': np.array(psd_com_b_dl_probes),
-        'psd_dir_b_dl': np.array(psd_dir_b_dl_probes),
-        'psd_dir_v_dl': np.array(psd_dir_v_dl_probes),
-        'psd_rho_dl': np.array(psd_rho_dl_probes),
-        'psd_t_dl': np.array(psd_t_dl_probes),
-        'mag_comp_dl': np.array(mag_comp_dl_probes),
-
         'flatness_b': np.array(flatness_b_probes),
         'flatness_v': np.array(flatness_v_probes),
         'flatness_rho': np.array(flatness_rho_probes),
         'flatness_t': np.array(flatness_t_probes),
-
-        'flatness_b_dl': np.array(flatness_b_dl_probes),
-        'flatness_v_dl': np.array(flatness_v_dl_probes),
-        'flatness_rho_dl': np.array(flatness_rho_dl_probes),
-        'flatness_t_dl': np.array(flatness_t_dl_probes),
 
         'y_ref_b_53': np.array(y_ref_b_53_probes), 'y_ref_b_1': np.array(y_ref_b_1_probes),
         'y_ref_v_53': np.array(y_ref_v_53_probes), 'y_ref_v_1': np.array(y_ref_v_1_probes),
         'y_ref_rho_53': np.array(y_ref_rho_53_probes), 'y_ref_rho_1': np.array(y_ref_rho_1_probes),
         'y_ref_t_53': np.array(y_ref_t_53_probes), 'y_ref_t_1': np.array(y_ref_t_1_probes),
 
-        'y_ref_b_53_dl': np.array(y_ref_b_53_dl_probes), 'y_ref_b_1_dl': np.array(y_ref_b_1_dl_probes),
-        'y_ref_v_53_dl': np.array(y_ref_v_53_dl_probes), 'y_ref_v_1_dl': np.array(y_ref_v_1_dl_probes),
-        'y_ref_rho_53_dl': np.array(y_ref_rho_53_dl_probes), 'y_ref_rho_1_dl': np.array(y_ref_rho_1_dl_probes),
-        'y_ref_t_53_dl': np.array(y_ref_t_53_dl_probes), 'y_ref_t_1_dl': np.array(y_ref_t_1_dl_probes),
-
-        'hm': np.array(hm_probes), 'scale_avg_hm': np.array(scale_avg_hm_probes),
-        'hm_dl': np.array(hm_dl_probes), 'scale_avg_hm_dl': np.array(scale_avg_hm_dl_probes),
-
         'metrics': np.array(metrics_list_probes)
     }
 
-    return time_hours, plot_freqs, tau_minutes, scale_h_wavelet, master_seed, sim_data
+    return time_hours, plot_freqs, tau_minutes, master_seed, sim_data
 
 # Plot definition
 def plot_timeseries(ax, x, y, title, ylabel, show_zero=False, is_log=False, cme_bounds=None, hcs_time=None, sheath_bounds=None, **kwargs):
@@ -1566,78 +979,13 @@ def plot_mag_compressibility(ax, f, mag_comp, title):
     ax.set_ylabel(r'$C_{B}$')
     ax.set_xlabel(r'$Frequency\,\,[Hz]$')
 
-def plot_epd(ax, x, f_he, f_le, title, cme_bounds=None, shock_idx=None, **kwargs):
-    color = kwargs.pop('color', 'black')
-    base_label = kwargs.pop('label', '')
-    alpha = kwargs.pop('alpha', 1.0)
-    label_he = f"{base_label} HE channel (>50 MeV)" if base_label else 'HE channel (>50 MeV)'
-    label_le = f"{base_label} LE channel (>10 MeV)" if base_label else 'LE channel (>10 MeV)'
-    ax.plot(x, f_he, color=color, linewidth=1.5, label=label_he, alpha=alpha, **kwargs)
-    ax.plot(x, f_le, color=color, linewidth=0.5, label=label_le, alpha=alpha, **kwargs)
-    ax.set_yscale('log')
-    ax.set_title(title)
-    ax.set_ylabel(r'$Flux\,\,[counts\,\,cm^{-2}\,\,sr^{-1}\,\,s^{-1}]$')
-    ax.set_xlabel(r'$Time\,\,[h]$')
-    ax.set_xlim(0, max(x))
-
-    if cme_bounds is not None and len(cme_bounds) == 2 and not np.isnan(cme_bounds[0]):
-        ax.axvspan(cme_bounds[0], cme_bounds[1], color='red', alpha=0.15, label='CME')
-    if shock_idx is not None and shock_idx > 0:
-        ax.axvline(x[shock_idx], color='orange', linestyle='--', linewidth=2, label='CME shock')
-
-    handles, labels = ax.get_legend_handles_labels()
-    by_label = dict(zip(labels, handles))
-    ncol = 2 if base_label else 1
-    ax.legend(by_label.values(), by_label.keys(), loc='lower left', fontsize='small', framealpha=0.8, ncol=ncol)
-
-def plot_helicity_spectrogram(time_h, scale_h, hm_2d, scale_avg_hm, small_scale_h, large_scale_h, cme_bounds=None, title=r'$Magnetic\,\,helicity\,\,spectrogram$'):
-    log_scales_h = np.log2(scale_h)
-
-    levels = 50
-    max_hm = np.nanmax(np.abs(hm_2d))
-    contour_levels = np.linspace(-max_hm, max_hm, levels)
-
-    fig, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(10, 8), gridspec_kw={'height_ratios': [2, 1]})
-
-    # Top panel
-    cf = ax_top.contourf(time_h, log_scales_h, hm_2d, levels=contour_levels, cmap='RdBu_r', vmin=-max_hm, vmax=max_hm)
-    ax_top.set_ylim(np.log2(large_scale_h), np.log2(small_scale_h))
-
-    y_ticks_val = [4, 8, 16, 32, 64]
-    ax_top.set_yticks(np.log2(y_ticks_val))
-    ax_top.set_yticklabels(y_ticks_val)
-
-    ax_top.set_ylabel(r'$Scale\,\,[h]$')
-    ax_top.set_title(title)
-    ax_top.set_xlim(min(time_h), max(time_h))
-
-    cbar = fig.colorbar(cf, ax=ax_top, location='top', pad=0.08)
-    cbar.set_label(r'$H_{m}\,\,[nT^{2}\,\,s\,\,Hz^{-8/3}]$')
-
-    # CME bounds
-    if cme_bounds is not None and len(cme_bounds) == 2 and not np.isnan(cme_bounds[0]):
-        t_start, t_end = cme_bounds
-        ax_top.axvline(t_start, color='k', linestyle='--', linewidth=2)
-        ax_top.axvline(t_end, color='k', linestyle='--', linewidth=2)
-        ax_bot.axvline(t_start, color='k', linestyle='--', linewidth=2)
-        ax_bot.axvline(t_end, color='k', linestyle='--', linewidth=2)
-
-    # Bottom panel
-    ax_bot.plot(time_h, scale_avg_hm, 'k-')
-    ax_bot.axhline(0, color='r', linestyle='--')
-    ax_bot.set_xlim(min(time_h), max(time_h))
-    ax_bot.set_xlabel(r'$Time\,\,[h]$')
-    ax_bot.set_ylabel(f'$Scale-avg\,\,H_m$\n{int(small_scale_h)}$-${int(large_scale_h)} $h$')
-
-    return fig
-
 # ======================
-# == 5. WEB FRONT-END ==
+# == 4. WEB FRONT-END ==
 # ======================
 
-st.title("🛰 SHIELD E2E Mission Performance Model")
+st.title("🛰 Multi-Scale Heliospheric Model")
 st.markdown("""
-This *End-to-End* simulator generates high-resolution synthetic time series of the solar wind and main heliospheric transients, such as Coronal Mass Ejections (CMEs), Corotating Interaction Regions (CIRs), Heliospheric Current Sheet (HCS) crossings. It is designed to test the multi-spacecraft SHIELD data acquisition chain, validate instrument requirements, and provide a testing environment for predictive *Space Weather* algorithms.
+This simulator generates multi-scale, high-resolution synthetic time series of the solar wind and main heliospheric transients, such as Coronal Mass Ejections (CMEs), Corotating Interaction Regions (CIRs), Heliospheric Current Sheet (HCS) crossings. It is designed to test the multi-spacecraft SHIELD mission performance and provide a testing environment for predictive *Space Weather* algorithms.
 """)
 st.markdown("---")
 st.write("Use the sidebar to configure the transients and solar wind plasma properties")
@@ -1710,14 +1058,7 @@ if st.session_state.get('sim_completed', False):
 
         cme = np.linspace(phi_cme - half_width_cme, phi_cme + half_width_cme, 100)
         ax_orb.fill_between(cme, 0, np.ones_like(cme) * r_cme_front, color='red', alpha=0.25, label='CME')
-        ax_orb.plot([phi_cme, phi_cme], [0, r_cme_front], 'r-', linewidth=1.5, label='CME axis (true)')
-
-        # Estimated CME direction
-        valid_probes = [i for i in range(num_probes) if sim_data['metrics'][i]['dbm_tt_hours'] > 0]
-
-        if len(valid_probes) >= 3:
-            t_peaks, phi_est = cme_direction_estimate(time_h, sim_data['scale_avg_hm'], r_probes, lon_probes)
-            ax_orb.plot([np.radians(phi_est), np.radians(phi_est)], [0, r_cme_front], 'b--', linewidth=1.5, label='CME axis (estimated)')
+        ax_orb.plot([phi_cme, phi_cme], [0, r_cme_front], 'r-', linewidth=1.5, label='CME axis')
 
     ax_orb.set_ylim(0, max(r_probes + [1.0]) * 1.4)
     ax_orb.set_yticks([0.5, 1.0, 1.5])
@@ -1787,7 +1128,7 @@ if st.session_state.get('sim_completed', False):
     probe_names = [f"Probe {i+1} ({r_probes[i]:.2f} au, {lon_probes[i]:.2f}°)" for i in range(num_probes)] + ["All probes"]
     selected_probe = st.selectbox("Select the probe:", probe_names)
 
-    tab_main_1, tab_main_2, tab_main_3, tab_main_4 = st.tabs(["**(1) Simulated data**", "**(2) Acquired data**", "**(3) Downlink to Earth**", "**(4) Ground segment**"])
+    tab_main_1 = st.tabs(["**Synthetic data**"])
 
     with tab_main_1:
         tab_B, tab_V, tab_N, tab_T, tab_SEP = st.tabs(["Magnetic field", "Solar wind velocity", "Density", "Temperature", "Particle"])
@@ -2004,520 +1345,6 @@ if st.session_state.get('sim_completed', False):
 
                 st.markdown("---")
 
-        with tab_SEP:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig08, axs08 = plt.subplots(figsize=(10, 4))
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_epd(axs08, time_h, sim_data['flux_he'][i], sim_data['flux_le'][i], 'SEP event flux (all SHIELD probes)', cme_bounds=None, shock_idx=None, color=c, label=lbl, alpha=0.8)
-
-                plt.tight_layout()
-                st.pyplot(fig08)
-                st.caption("Simulated Solar Energetic Particle (SEP) flux time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig08, axs08 = plt.subplots(figsize=(10, 4))
-
-                plot_epd(axs08, time_h, sim_data['flux_he'][p_idx], sim_data['flux_le'][p_idx], f'SEP event flux at {r_probes[p_idx]:.2f} au', cme_bounds=sim_data['cme_bounds'][p_idx], shock_idx=sim_data['epd_shock_idx'][p_idx])
-
-                plt.tight_layout()
-                st.pyplot(fig08)
-                st.caption("Simulated Solar Energetic Particle (SEP) flux time series")
-
-                st.markdown("---")
-
-    with tab_main_2:
-        tab_B_acq, tab_V_acq, tab_N_acq, tab_T_acq, tab_SEP_acq = st.tabs(["Magnetic field", "Solar wind velocity", "Density", "Temperature", "Particle"])
-
-        with tab_B_acq:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig09, axs09 = plt.subplots(2, 2, figsize=(10, 8))
-                fig09.suptitle('Aqcuired magnetic field (all SHIELD probes)')
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_timeseries(axs09[0,0], time_h, sim_data['bx_acq'][i], r'$B_{x}$', r'$B_{x}\,\,[nT]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs09[0,1], time_h, sim_data['by_acq'][i], r'$B_{y}$', r'$B_{y}\,\,[nT]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs09[1,0], time_h, sim_data['bz_acq'][i], r'$B_{z}$', r'$B_{z}\,\,[nT]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs09[1,1], time_h, sim_data['b_acq'][i],  r'$|B|$',   r'$|B|\,\,[nT]$',   show_zero=False, color=c, label=lbl, alpha=0.8)
-
-                plt.tight_layout()
-                st.pyplot(fig09)
-                st.caption(rf"Acquired magnetic field vector $\mathbf{{B}}$ time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig09, axs09 = plt.subplots(2, 2, figsize=(10, 8))
-                fig09.suptitle(f'Aqcuired magnetic field at {r_probes[p_idx]:.2f} au')
-
-                plot_timeseries(axs09[0,0], time_h, sim_data['bx_acq'][p_idx], r'$B_{x}$', r'$B_{x}\,\,[nT]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs09[0,1], time_h, sim_data['by_acq'][p_idx], r'$B_{y}$', r'$B_{y}\,\,[nT]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs09[1,0], time_h, sim_data['bz_acq'][p_idx], r'$B_{z}$', r'$B_{z}\,\,[nT]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs09[1,1], time_h, sim_data['b_acq'][p_idx], r'$|B|$', r'$|B|\,\,[nT]$', cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-
-                plt.tight_layout()
-                st.pyplot(fig09)
-                st.caption(rf"Acquired magnetic field vector $\mathbf{{B}}$ time series")
-
-        with tab_V_acq:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig10, axs10 = plt.subplots(2, 2, figsize=(10, 8))
-                fig10.suptitle('Acquired solar wind plasma velocity (all SHIELD probes)')
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_timeseries(axs10[0,0], time_h, sim_data['vx_acq'][i], r'$V_{x}$', r'$V_{x}\,\,[km s^{-1}]$', show_zero=False, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs10[0,1], time_h, sim_data['vy_acq'][i], r'$V_{y}$', r'$V_{y}\,\,[km s^{-1}]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs10[1,0], time_h, sim_data['vz_acq'][i], r'$V_{z}$', r'$V_{z}\,\,[km s^{-1}]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs10[1,1], time_h, sim_data['v_acq'][i],  r'$|V|$',   r'$|V|\,\,[km s^{-1}]$',   show_zero=False, color=c, label=lbl, alpha=0.8)
-
-                plt.tight_layout()
-                st.pyplot(fig10)
-                st.caption(rf"Acquired solar wind velocity vector $\mathbf{{V}}$ time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig10, axs10 = plt.subplots(2, 2, figsize=(10, 8))
-                fig10.suptitle(f'Acquired solar wind plasma velocity at {r_probes[p_idx]:.2f} au')
-
-                plot_timeseries(axs10[0,0], time_h, sim_data['vx_acq'][p_idx], r'$V_{x}$', r'$V_{x}\,\,[km s^{-1}]$', cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs10[0,1], time_h, sim_data['vy_acq'][p_idx], r'$V_{y}$', r'$V_{y}\,\,[km s^{-1}]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs10[1,0], time_h, sim_data['vz_acq'][p_idx], r'$V_{z}$', r'$V_{z}\,\,[km s^{-1}]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs10[1,1], time_h, sim_data['v_acq'][p_idx], r'$|V|$', r'$|V|\,\,[km s^{-1}]$', cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-
-                plt.tight_layout()
-                st.pyplot(fig10)
-                st.caption(rf"Acquired solar wind velocity vector $\mathbf{{V}}$ time series")
-
-                st.markdown("---")
-
-        with tab_N_acq:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig11, axs11 = plt.subplots(1, 2, figsize=(10, 4))
-                fig11.suptitle('Acquired solar wind plasma density (all SHIELD probes)')
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_timeseries(axs11[0], time_h, sim_data['n_density_acq'][i], r'$Density$', r'$Density\,\,[cm^{-3}]$', show_zero=False, color=c, label=lbl, alpha=0.8)
-
-                axs11[1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig11)
-                st.caption(rf"Acquired solar wind plasma density $\rho$ time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig11, axs11 = plt.subplots(1, 2, figsize=(10, 4))
-                fig11.suptitle(f'Acquired solar wind plasma density at {r_probes[p_idx]:.2f} au')
-
-                plot_timeseries(axs11[0], time_h, sim_data['n_density_acq'][p_idx], r'$Density$', r'$Density\,\,[cm^{-3}]$', cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-
-                axs11[1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig11)
-                st.caption(rf"Acquired solar wind plasma density $\rho$ time series")
-
-                st.markdown("---")
-
-        with tab_T_acq:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig12, axs12 = plt.subplots(1, 2, figsize=(10, 4))
-                fig12.suptitle('Acquired solar wind plasma temperature (all SHIELD probes)')
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_timeseries(axs12[0], time_h, sim_data['t_temperature_acq'][i], r'$Temperature$', r'$Temperature\,\,[K]$', is_log=True, color=c, label=lbl, alpha=0.8)
-
-                axs12[1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig12)
-                st.caption(rf"Acquired solar wind plasma temperature $T$ time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig12, axs12 = plt.subplots(1, 2, figsize=(10, 4))
-                fig12.suptitle(f'Acquired solar wind plasma temperature at {r_probes[p_idx]:.2f} au')
-
-                plot_timeseries(axs12[0], time_h, sim_data['t_temperature_acq'][p_idx], r'$Temperature$', r'$Temperature\,\,[K]$', is_log=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-
-                axs12[1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig12)
-                st.caption(rf"Acquired solar wind plasma temperature $T$ time series")
-
-                st.markdown("---")
-
-        with tab_SEP_acq:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig13, axs13 = plt.subplots(figsize=(10, 4))
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_epd(axs13, time_h, sim_data['flux_he_acq'][i], sim_data['flux_le_acq'][i], 'Acquired SEP event flux (all SHIELD probes)', cme_bounds=None, shock_idx=None, color=c, label=lbl, alpha=0.8)
-
-                plt.tight_layout()
-                st.pyplot(fig13)
-                st.caption("Acquired Solar Energetic Particle (SEP) flux time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig13, axs13 = plt.subplots(figsize=(10, 4))
-
-                plot_epd(axs13, time_h, sim_data['flux_he_acq'][p_idx], sim_data['flux_le_acq'][p_idx], f'Acquired SEP event flux at {r_probes[p_idx]:.2f} au', cme_bounds=sim_data['cme_bounds'][p_idx], shock_idx=sim_data['epd_shock_idx'][p_idx])
-
-                plt.tight_layout()
-                st.pyplot(fig13)
-                st.caption("Acquired Solar Energetic Particle (SEP) flux time series")
-
-                st.markdown("---")
-
-    with tab_main_3:
-        tab_B_dl, tab_V_dl, tab_N_dl, tab_T_dl, tab_SEP_dl = st.tabs(["Magnetic field", "Solar wind velocity", "Density", "Temperature", "Particle"])
-
-        with tab_B_dl:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig14, axs14 = plt.subplots(2, 2, figsize=(10, 8))
-                fig14.suptitle('Downlinked magnetic field (all SHIELD probes)')
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_timeseries(axs14[0,0], time_h, sim_data['bx_dl'][i], r'$B_{x}$', r'$B_{x}\,\,[nT]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs14[0,1], time_h, sim_data['by_dl'][i], r'$B_{y}$', r'$B_{y}\,\,[nT]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs14[1,0], time_h, sim_data['bz_dl'][i], r'$B_{z}$', r'$B_{z}\,\,[nT]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs14[1,1], time_h, sim_data['b_dl'][i],  r'$|B|$',   r'$|B|\,\,[nT]$',   show_zero=False, color=c, label=lbl, alpha=0.8)
-
-                plt.tight_layout()
-                st.pyplot(fig14)
-                st.caption(rf"Downlinked magnetic field vector $\mathbf{{B}}$ time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig14, axs14 = plt.subplots(2, 2, figsize=(10, 8))
-                fig14.suptitle(f'Downlinked magnetic field at {r_probes[p_idx]:.2f} au')
-
-                plot_timeseries(axs14[0,0], time_h, sim_data['bx_dl'][p_idx], r'$B_{x}$', r'$B_{x}\,\,[nT]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs14[0,1], time_h, sim_data['by_dl'][p_idx], r'$B_{y}$', r'$B_{y}\,\,[nT]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs14[1,0], time_h, sim_data['bz_dl'][p_idx], r'$B_{z}$', r'$B_{z}\,\,[nT]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs14[1,1], time_h, sim_data['b_dl'][p_idx], r'$|B|$', r'$|B|\,\,[nT]$', cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-
-                plt.tight_layout()
-                st.pyplot(fig14)
-                st.caption(rf"Downlinked magnetic field vector $\mathbf{{B}}$ time series")
-
-                st.markdown("---")
-
-                # Spectral analysis
-                fig15, axs15 = plt.subplots(2, 2, figsize=(10, 8))
-                fig15.suptitle(f'Power Spectral Density (PSD), flatness & magnetic compressibility of downlinked B at {r_probes[p_idx]:.2f} au')
-
-                plot_psd(axs15[0,0], freqs, sim_data['psd_dir_b_dl'][p_idx], sim_data['y_ref_b_53_dl'][p_idx], sim_data['y_ref_b_1_dl'][p_idx], r'$PSD$', r'$PSD\,\,[nT^{2} Hz^{-1}]$', cfg['flags'], 1.0 / cfg['simulation']['t_break'])
-                plot_flatness(axs15[1,0], taus, sim_data['flatness_b_dl'][p_idx], r'$Flatness$')
-                plot_mag_compressibility(axs15[0,1], freqs, sim_data['mag_comp_dl'][p_idx], r'$Magnetic\,\,compressibility$')
-
-                axs15[1,1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig15)
-                st.caption(rf"Power Spectral Density (PSD), flatness, and magnetic compressibility spectrum of the downlinked magnetic field vector $\mathbf{{B}}$ time series")
-
-                st.markdown("---")
-
-        with tab_V_dl:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig16, axs16 = plt.subplots(2, 2, figsize=(10, 8))
-                fig16.suptitle('Downlinked solar wind plasma velocity (all SHIELD probes)')
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_timeseries(axs16[0,0], time_h, sim_data['vx_dl'][i], r'$V_{x}$', r'$V_{x}\,\,[km s^{-1}]$', show_zero=False, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs16[0,1], time_h, sim_data['vy_dl'][i], r'$V_{y}$', r'$V_{y}\,\,[km s^{-1}]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs16[1,0], time_h, sim_data['vz_dl'][i], r'$V_{z}$', r'$V_{z}\,\,[km s^{-1}]$', show_zero=True, color=c, label=lbl, alpha=0.8)
-                    plot_timeseries(axs16[1,1], time_h, sim_data['v_dl'][i],  r'$|V|$',   r'$|V|\,\,[km s^{-1}]$',   show_zero=False, color=c, label=lbl, alpha=0.8)
-
-                plt.tight_layout()
-                st.pyplot(fig16)
-                st.caption(rf"Downlinked solar wind velocity vector $\mathbf{{V}}$ time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig16, axs16 = plt.subplots(2, 2, figsize=(10, 8))
-                fig16.suptitle(f'Downlinked solar wind plasma velocity at {r_probes[p_idx]:.2f} au')
-
-                plot_timeseries(axs16[0,0], time_h, sim_data['vx_dl'][p_idx], r'$V_{x}$', r'$V_{x}\,\,[km s^{-1}]$', cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs16[0,1], time_h, sim_data['vy_dl'][p_idx], r'$V_{y}$', r'$V_{y}\,\,[km s^{-1}]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs16[1,0], time_h, sim_data['vz_dl'][p_idx], r'$V_{z}$', r'$V_{z}\,\,[km s^{-1}]$', show_zero=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-                plot_timeseries(axs16[1,1], time_h, sim_data['v_dl'][p_idx], r'$|V|$', r'$|V|\,\,[km s^{-1}]$', cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-
-                plt.tight_layout()
-                st.pyplot(fig16)
-                st.caption(rf"Downlinked solar wind velocity vector $\mathbf{{V}}$ time series")
-
-                st.markdown("---")
-
-                # Spectral analysis
-                fig17, axs17 = plt.subplots(2, 2, figsize=(10, 8))
-                fig17.suptitle(f'Power Spectral Density (PSD) & flatness of downlinked V at {r_probes[p_idx]:.2f} au')
-
-                plot_psd(axs17[0,0], freqs, sim_data['psd_dir_v_dl'][p_idx], sim_data['y_ref_v_53_dl'][p_idx], sim_data['y_ref_v_1_dl'][p_idx], r'$PSD$', r'$PSD\,\,[km^{2} s^{-2} Hz^{-1}]$', cfg['flags'], 1.0 / cfg['simulation']['t_break'])
-                plot_flatness(axs17[0,1], taus, sim_data['flatness_v_dl'][p_idx], r'$Flatness$')
-                axs17[1,0].axis('off'); axs17[1,1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig17)
-                st.caption(rf"Power Spectral Density (PSD) and flatness of the downlinked solar wind velocity vector $\mathbf{{V}}$ time series")
-
-                st.markdown("---")
-
-        with tab_N_dl:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig18, axs18 = plt.subplots(1, 2, figsize=(10, 4))
-                fig18.suptitle('Downlinked solar wind plasma density (all SHIELD probes)')
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_timeseries(axs18[0], time_h, sim_data['n_density_dl'][i], r'$Density$', r'$Density\,\,[cm^{-3}]$', show_zero=False, color=c, label=lbl, alpha=0.8)
-
-                axs18[1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig18)
-                st.caption(rf"Downlinked solar wind plasma density $\rho$ time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig18, axs18 = plt.subplots(1, 2, figsize=(10, 4))
-                fig18.suptitle(f'Downlinked solar wind plasma density at {r_probes[p_idx]:.2f} au')
-
-                plot_timeseries(axs18[0], time_h, sim_data['n_density_dl'][p_idx], r'$Density$', r'$Density\,\,[cm^{-3}]$', cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-
-                axs18[1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig18)
-                st.caption(rf"Downlinked solar wind plasma density $\rho$ time series")
-
-                st.markdown("---")
-
-                # Spectral analysis
-                fig19, axs19 = plt.subplots(1, 2, figsize=(10, 4))
-                fig19.suptitle(f'Power Spectral Density (PSD) & flatness of downlinked $\\rho$ at {r_probes[p_idx]:.2f} au')
-
-                plot_psd(axs19[0], freqs, sim_data['psd_rho_dl'][p_idx], sim_data['y_ref_rho_53_dl'][p_idx], sim_data['y_ref_rho_1_dl'][p_idx], r'$PSD$', r'$PSD\,\,[cm^{-6} Hz^{-1}]$', cfg['flags'], 1.0 / cfg['simulation']['t_break'])
-                plot_flatness(axs19[1], taus, sim_data['flatness_rho_dl'][p_idx], r'$Flatness$')
-
-                plt.tight_layout()
-                st.pyplot(fig19)
-                st.caption(rf"Power Spectral Density (PSD) and flatness of the downlinked solar wind plasma density $\rho$ time series")
-
-                st.markdown("---")
-
-        with tab_T_dl:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig20, axs20 = plt.subplots(1, 2, figsize=(10, 4))
-                fig20.suptitle('Downlinked solar wind plasma temperature (all SHIELD probes)')
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_timeseries(axs20[0], time_h, sim_data['t_temperature_dl'][i], r'$Temperature$', r'$Temperature\,\,[K]$', is_log=True, color=c, label=lbl, alpha=0.8)
-
-                axs20[1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig20)
-                st.caption(rf"Downlinked solar wind plasma temperature $T$ time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig20, axs20 = plt.subplots(1, 2, figsize=(10, 4))
-                fig20.suptitle(f'Downlinked solar wind plasma temperature at {r_probes[p_idx]:.2f} au')
-
-                plot_timeseries(axs20[0], time_h, sim_data['t_temperature_dl'][p_idx], r'$Temperature$', r'$Temperature\,\,[K]$', is_log=True, cme_bounds=sim_data['cme_bounds'][p_idx], hcs_time=sim_data['hcs_time'][p_idx], sheath_bounds=sim_data['sheath_bounds'][p_idx])
-
-                axs20[1].axis('off')
-
-                plt.tight_layout()
-                st.pyplot(fig20)
-                st.caption(rf"Downlinked solar wind plasma temperature $T$ time series")
-
-                st.markdown("---")
-
-                # Spectral analysis
-                fig21, axs21 = plt.subplots(1, 2, figsize=(10, 4))
-                fig21.suptitle(f'Power Spectral Density (PSD) & flatness of downlinked T at {r_probes[p_idx]:.2f} au')
-
-                plot_psd(axs21[0], freqs, sim_data['psd_t_dl'][p_idx], sim_data['y_ref_t_53_dl'][p_idx], sim_data['y_ref_t_1_dl'][p_idx], r'$PSD$', r'$PSD\,\,[K^{2} Hz^{-1}]$', cfg['flags'], 1.0 / cfg['simulation']['t_break'])
-                plot_flatness(axs21[1], taus, sim_data['flatness_t_dl'][p_idx], r'$Flatness$')
-
-                plt.tight_layout()
-                st.pyplot(fig21)
-                st.caption(rf"Power Spectral Density (PSD) and flatness of the downlinked solar wind plasma temperature $T$ time series")
-
-                st.markdown("---")
-
-        with tab_SEP_dl:
-            if selected_probe == "All probes":
-                colors = cm.rainbow(np.linspace(0, 1, num_probes))
-
-                # Time series
-                fig22, axs22 = plt.subplots(figsize=(10, 4))
-
-                for i in range(num_probes):
-                    c = colors[i]
-                    lbl = f"Probe {i+1}"
-
-                    plot_epd(axs22, time_h, sim_data['flux_he_dl'][i], sim_data['flux_le_dl'][i], 'Downlinked SEP event flux (all SHIELD probes)', cme_bounds=None, shock_idx=None, color=c, label=lbl, alpha=0.8)
-
-                plt.tight_layout()
-                st.pyplot(fig22)
-                st.caption("Downlinked Solar Energetic Particle (SEP) flux time series")
-
-                st.markdown("---")
-            else:
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Time series
-                fig22, axs22 = plt.subplots(figsize=(10, 4))
-
-                plot_epd(axs22, time_h, sim_data['flux_he_dl'][p_idx], sim_data['flux_le_dl'][p_idx], f'Downlinked SEP event flux at {r_probes[p_idx]:.2f} au', cme_bounds=sim_data['cme_bounds'][p_idx], shock_idx=sim_data['epd_shock_idx'][p_idx])
-
-                plt.tight_layout()
-                st.pyplot(fig22)
-                st.caption("Downlinked Solar Energetic Particle (SEP) flux time series")
-
-                st.markdown("---")
-
-    with tab_main_4:
-        tab_cme_det, tab_cme_dir, tab_AI_TT_pred, tab_AI_DST_pred = st.tabs(["CME detection", "CME direction estimation", "AI-based prediction of CME transit time", "AI-based prediction of CME geo-effectiveness"])
-
-        with tab_cme_det:
-            if selected_probe != "All probes":
-                p_idx = int(selected_probe.split(" ")[1]) - 1
-
-                # Magnetic helicity contour
-                fig_hm = plot_helicity_spectrogram(
-                    time_h = time_h,
-                    scale_h = scale_h,
-                    hm_2d = sim_data['hm_dl'][p_idx],
-                    scale_avg_hm = sim_data['scale_avg_hm_dl'][p_idx],
-                    small_scale_h = 4.0,
-                    large_scale_h = 64.0,
-                    cme_bounds = sim_data['cme_bounds'][p_idx],
-                    title = f'Magnetic helicity spectrogram at {r_probes[p_idx]:.2f} au'
-                )
-
-                st.pyplot(fig_hm)
-                st.caption(f"Magnetic helicity-based detection at SHIELD of the simulated Coronal Mass Ejection (CME)")
-                st.markdown("---")
-
-        with tab_cme_dir:
-            st.markdown("### 🎯 CME Direction Estimation (Timing Analysis)")
-            st.markdown("**Estimation of the CME propagation angle using the scaled-averaged magnetic helicity peaks across the SHIELD constellatio**")
-
-            valid_probes = [i for i in range(num_probes) if sim_data['metrics'][i]['dbm_tt_hours'] > 0]
-
-            if len(valid_probes) >= 3:
-                t_peaks, phi_est = cme_direction_estimate(time_h, sim_data['scale_avg_hm_dl'], r_probes, lon_probes)
-
-                phi_true = cfg['cme']['phi_cme_deg'] % 360
-                angular_error = min(abs(phi_true - phi_est), 360 - abs(phi_true - phi_est))
-
-                col1, col2, col3 = st.columns(3)
-                col1.metric("True propagation CME longitude", f"{phi_true:.1f}°")
-                col2.metric("Estimated propagation CME longitude", f"{phi_est:.1f}°")
-                col3.metric("Estimation error", f"{angular_error:.1f}°", delta_color="inverse")
-
-                st.info(f"💡 The calculation was performed triangulating the magnetic helicity peaks from {len(valid_probes)} probes")
-            else:
-                st.warning("💡 Not enough probes (at least 3) hit by the CME to perform triangulation")
-
-            st.markdown("---")
-
     # Data download
     st.markdown("### 💾 Export data")
     st.markdown(f'**Select the datasets and variables to download for Probe {p_idx+1} ({r_probes[p_idx]:.2f} au, {lon_probes[p_idx]:.2f}°):**')
@@ -2525,33 +1352,14 @@ if st.session_state.get('sim_completed', False):
     col1, col2, col3 = st.columns(3)
 
     with col1:
-        export_sim = st.checkbox("**(1) Simulated data**", value=True, key="exp_sim")
+        export_sim = st.checkbox("**(1) Synthetic data**", value=True, key="exp_sim")
         if export_sim:
             sim_b = st.checkbox("Magnetic field", key="sim_b")
             sim_v = st.checkbox("Solar wind velocity", key="sim_v")
             sim_n = st.checkbox("Density", key="sim_n")
             sim_t = st.checkbox("Temperature", key="sim_t")
-            sim_sep = st.checkbox("Particle", key="sim_sep")
 
-    with col2:
-        export_acq = st.checkbox("**(2) Acquired data**", value=True, key="exp_acq")
-        if export_acq:
-            acq_b = st.checkbox("Magnetic field", key="acq_b")
-            acq_v = st.checkbox("Solar wind velocity", key="acq_v")
-            acq_n = st.checkbox("Density", key="acq_n")
-            acq_t = st.checkbox("Temperature", key="acq_t")
-            acq_sep = st.checkbox("Particle", key="acq_sep")
-
-    with col3:
-        export_dl = st.checkbox("**(3) Downlink to Earth**", value=True, key="exp_dl")
-        if export_dl:
-            dl_b = st.checkbox("Magnetic field", key="dl_b")
-            dl_v = st.checkbox("Solar wind velocity", key="dl_v")
-            dl_n = st.checkbox("Density", key="dl_n")
-            dl_t = st.checkbox("Temperature", key="dl_t")
-            dl_sep = st.checkbox("Particle", key="dl_sep")
-
-    if not (export_sim or export_acq or export_dl):
+    if not (export_sim):
         st.warning("⚠️ Select at least one dataset and variable to download")
     else:
         data_columns = [time_h]
@@ -2562,65 +1370,19 @@ if st.session_state.get('sim_completed', False):
         if export_sim:
             if sim_b:
                 data_columns.extend([sim_data['bx'][p_idx], sim_data['by'][p_idx], sim_data['bz'][p_idx], sim_data['b'][p_idx]])
-                header_names.extend(["Bx (simulated) [nT]", "By (simulated) [nT]", "Bz (simulated) [nT]", "B (simulated) [nT]"])
+                header_names.extend(["Bx [nT]", "By [nT]", "Bz [nT]", "B [nT]"])
 
             if sim_v:
                 data_columns.extend([sim_data['vx'][p_idx], sim_data['vy'][p_idx], sim_data['vz'][p_idx], sim_data['v'][p_idx]])
-                header_names.extend(["Vx (simulated) [km/s]", "Vy (simulated) [km/s]", "Vz (simulated) [km/s]", "V (simulated) [km/s]"])
+                header_names.extend(["Vx [km/s]", "Vy [km/s]", "Vz [km/s]", "V [km/s]"])
 
             if sim_n:
                 data_columns.extend([sim_data['n_density'][p_idx]])
-                header_names.extend(["n (simulated) [1/cm3]"])
+                header_names.extend(["n [1/cm3]"])
 
             if sim_t:
                 data_columns.extend([sim_data['t_temperature'][p_idx]])
-                header_names.extend(["T (simulated) [K]"])
-
-            if sim_sep:
-                data_columns.extend([sim_data['flux_he'][p_idx], sim_data['flux_le'][p_idx]])
-                header_names.extend(["Flux HE channel (simulated) [counts/cm2/s/sr]", "Flux LE channel (simulated) [counts/cm2/s/sr]"])
-
-        if export_acq:
-            if acq_b:
-                data_columns.extend([sim_data['bx_acq'][p_idx], sim_data['by_acq'][p_idx], sim_data['bz_acq'][p_idx], sim_data['b_acq'][p_idx]])
-                header_names.extend(["Bx (acquired) [nT]", "By (acquired) [nT]", "Bz (acquired) [nT]", "B (acquired) [nT]"])
-
-            if acq_v:
-                data_columns.extend([sim_data['vx_acq'][p_idx], sim_data['vy_acq'][p_idx], sim_data['vz_acq'][p_idx], sim_data['v_acq'][p_idx]])
-                header_names.extend(["Vx (acquired) [km/s]", "Vy (acquired) [km/s]", "Vz (acquired) [km/s]", "V (acquired) [km/s]"])
-
-            if acq_n:
-                data_columns.extend([sim_data['n_density_acq'][p_idx]])
-                header_names.extend(["n (acquired) [1/cm3]"])
-
-            if acq_t:
-                data_columns.extend([sim_data['t_temperature_acq'][p_idx]])
-                header_names.extend(["T (acquired) [K]"])
-
-            if acq_sep:
-                data_columns.extend([sim_data['flux_he_acq'][p_idx], sim_data['flux_le_acq'][p_idx]])
-                header_names.extend(["Flux HE channel (acquired) [counts/cm2/s/sr]", "Flux LE channel (acquired) [counts/cm2/s/sr]"])
-
-        if export_dl:
-            if dl_b:
-                data_columns.extend([sim_data['bx_dl'][p_idx], sim_data['by_dl'][p_idx], sim_data['bz_dl'][p_idx], sim_data['b_dl'][p_idx]])
-                header_names.extend(["Bx (downlinked) [nT]", "By (downlinked) [nT]", "Bz (downlinked) [nT]", "B (downlinked) [nT]"])
-
-            if dl_v:
-                data_columns.extend([sim_data['vx_dl'][p_idx], sim_data['vy_dl'][p_idx], sim_data['vz_dl'][p_idx], sim_data['v_dl'][p_idx]])
-                header_names.extend(["Vx (downlinked) [km/s]", "Vy (downlinked) [km/s]", "Vz (downlinked) [km/s]", "V (downlinked) [km/s]"])
-
-            if dl_n:
-                data_columns.extend([sim_data['n_density_dl'][p_idx]])
-                header_names.extend(["n (downlinked) [1/cm3]"])
-
-            if dl_t:
-                data_columns.extend([sim_data['t_temperature_dl'][p_idx]])
-                header_names.extend(["T (downlinked) [K]"])
-
-            if dl_sep:
-                data_columns.extend([sim_data['flux_he_dl'][p_idx], sim_data['flux_le_dl'][p_idx]])
-                header_names.extend(["Flux HE channel (downlinked) [counts/cm2/s/sr]", "Flux LE channel (downlinked) [counts/cm2/s/sr]"])
+                header_names.extend(["T [K]"])
 
         if len(data_columns) == 1:
             st.warning("⚠️ Check at least one variable")
