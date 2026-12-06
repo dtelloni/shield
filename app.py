@@ -1669,14 +1669,14 @@ def main():
                     st.metric(label=r"Mean proton beta $\langle \beta_p \rangle$", value=f"{m['mean_beta']:.3f}")
                     st.metric("Mean |B|", f"{m['mean_b']:.2f} nT")
                 with c2:
-                    st.metric(label=r"Cross-helicity $sigma_c$", value=f"{m['sigma_c']:+.3f}")
+                    st.metric(label=r"Cross-helicity $\sigma_c$", value=f"{m['sigma_c']:+.3f}")
                     st.metric(label=r"Measured Alfvén ratio $r_A$", value=f"{m['r_alfven_meas']:.3f}")
                 with c3:
                     st.metric("Mean |V|", f"{m['mean_v']:.1f} km/s")
                     st.metric("Mean density <n>", f"{m['mean_n']:.2f} cm^-3")
                 with c4:
                     st.metric(label=r"Integrated compressibility $C_B$", value=f"{m['mean_comp']:.3f}")
-                    st.metric(label=r"$zeta_4$ ESS (data / theory)", value=f"{m['zeta_4_meas']:.2f} / {zeta4_th:.2f}")
+                    st.metric(label=r"$\zeta_4$ ESS (data / theory)", value=f"{m['zeta_4_meas']:.2f} / {zeta4_th:.2f}")
 
                 if m["dbm_tt_hours"] > 0.0 and np.isfinite(m["dbm_tt_hours"]):
                     st.info(
