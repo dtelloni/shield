@@ -22,7 +22,7 @@ ALFVEN_CONV = 1e-12 / np.sqrt(MU_0 * M_P * 1e6)
 # Exact proton plasma beta factor: beta_p = BETA_CONV * n [cm^-3] * T [K] / B [nT]^2 (~3.4699e-5)
 BETA_CONV = (2.0 * MU_0 * K_B * 1e6) / 1e-18
 
-# Default 9-probe SHIELD constellation (Table 1) if orbit file is unavailable
+# Default 9-probe SHIELD constellation (Table 1) if external orbit file is absent
 DEFAULT_SHIELD_R_AU = [1.12, 1.10, 1.03, 0.93, 0.85, 0.85, 0.93, 1.03, 1.10]
 DEFAULT_SHIELD_LON_DEG = [0.00, 350.82, 344.62, 344.71, 353.34, 6.66, 15.29, 15.38, 9.18]
 
@@ -33,33 +33,38 @@ DEFAULT_SHIELD_LON_DEG = [0.00, 350.82, 344.62, 344.71, 353.34, 6.66, 15.29, 15.
 
 def theoretical_zeta_q(q_values, cascade_model, param):
     """
-    Exact analytical structure-function scaling exponents zeta_q in the f^-5/3
-    inertial range (H = 1/3) for the implemented multiplicative cascade models:
+    Analytical structure-function scaling exponents zeta_q in the f^-5/3
+    inertial range (H = 1/3) for both implemented multiplicative cascades:
       - 'lognormal': Continuous Bacry-Muzy / Lubke et al. (2024) cascade
             zeta_q = q/3 - (lambda^2 / 2) * q * (q - 2)
       - 'p_model_confined': Variance-modulated binomial cascade (dx = eta * sqrt(mu))
-            zeta_q = q/3 - log2( 0.5 * ((2*p)^(q/2) + (2*(1-p))^(q/2)) )
-    Note that zeta_2 = 2/3 identically in both models, ensuring exact f^-5/3 PSD.
+            zeta_q = q/3 - log2( 0.5 * ((2*p_sim)^(q/2) + (2*(1-p_sim))^(q/2)) )
+    In both models zeta_2 = 2/3 identically, preserving an exact f^-5/3 PSD.
     """
     q = np.asarray(q_values, dtype=float)
     if cascade_model == "lognormal":
         lam2 = float(param)
         return (q / 3.0) - 0.5 * lam2 * q * (q - 2.0)
     else:
-        p = float(param)
-        term = 0.5 * ((2.0 * p) ** (0.5 * q) + (2.0 * (1.0 - p)) ** (0.5 * q))
+        p_sim = float(param)
+        term = 0.5 * ((2.0 * p_sim) ** (0.5 * q) + (2.0 * (1.0 - p_sim)) ** (0.5 * q))
         return (q / 3.0) - np.log2(term)
 
 
 def compute_spatial_correlation_matrix(
-    r_au, lon_deg, lat_deg, v_avg_kms, omega_sun, lambda_perp_au, tau_c_hours, enable_corr=True
+    r_au, lon_deg, lat_deg, v_avg_kms, lambda_perp_au, tau_c_hours, enable_corr=True
 ):
     """
-    Builds the symmetric positive-definite inter-node spatial correlation matrix:
+    Constructs the strictly positive-definite inter-node advective correlation matrix
+    for radially convected solar wind turbulence (Taylor's hypothesis):
         C_ij = exp( -Delta_s_perp_ij / lambda_perp - |Delta_t_adv_ij| / tau_c )
-    where Delta_s_perp_ij is the Euclidean chord separation at 1 au between the
-    Parker-spiral-connected flux tubes sampled by nodes i and j, and Delta_t_adv_ij
-    is the radial advection transit time difference between r_i and r_j.
+    where:
+      - Delta_s_perp_ij = ||r_hat_i - r_hat_j||_2 [au] is the Euclidean chord
+        separation at 1 au between the radial flow lines of nodes i and j;
+      - Delta_t_adv_ij = |r_i - r_j| * L_au / V_avg is the radial advection lag.
+
+    Because both factors are valid positive-definite kernels (3D Matern-1/2 and 1D OU),
+    their Schur product C_ij is guaranteed symmetric positive definite for any constellation.
     """
     n = len(r_au)
     if (not enable_corr) or n <= 1:
@@ -69,48 +74,40 @@ def compute_spatial_correlation_matrix(
     phi_rad = np.radians((np.asarray(lon_deg, dtype=float) + 180.0) % 360.0 - 180.0)
     lat_rad = np.radians(np.asarray(lat_deg, dtype=float))
 
-    # Map each node along its Parker spiral back to the 1 au reference sphere:
-    # A spiral arm obeys phi(r) = phi_0 - omega_sun * (r - r_0) * L_au / V
-    # so the 1 au footpoint longitude of node i is phi_foot_i = phi_i + omega*(r_i - 1)*L_au/V
-    phi_foot = phi_rad + (omega_sun * (r_arr - 1.0) * AU_TO_KM) / max(v_avg_kms, 1.0)
+    # Unit radial ray directions (intersections on the 1 au reference sphere)
+    rx = np.cos(lat_rad) * np.cos(phi_rad)
+    ry = np.cos(lat_rad) * np.sin(phi_rad)
+    rz = np.sin(lat_rad)
+    ray_coords = np.column_stack([rx, ry, rz])
 
-    # 3D unit-sphere coordinates of 1 au flux-tube footpoints (in au)
-    fx = np.cos(lat_rad) * np.cos(phi_foot)
-    fy = np.cos(lat_rad) * np.sin(phi_foot)
-    fz = np.sin(lat_rad)
-    foot_coords = np.column_stack([fx, fy, fz])
+    # Pairwise transverse chord separation at 1 au [au]
+    diff_ray = ray_coords[:, None, :] - ray_coords[None, :, :]
+    ds_perp_au = np.linalg.norm(diff_ray, axis=-1)
 
-    # Pairwise Euclidean chord separation across flux tubes [au]
-    diff_foot = foot_coords[:, None, :] - foot_coords[None, :, :]
-    ds_perp = np.linalg.norm(diff_foot, axis=-1)
-
-    # Pairwise radial advection time difference [hours]
+    # Pairwise radial advection transit lag [h]
     dt_adv_h = np.abs(r_arr[:, None] - r_arr[None, :]) * AU_TO_KM / (max(v_avg_kms, 1.0) * 3600.0)
 
-    inv_lam = 1.0 / max(lambda_perp_au, 1e-6)
-    inv_tau = 1.0 / max(tau_c_hours, 1e-6)
+    inv_lam = 1.0 / max(float(lambda_perp_au), 1e-6)
+    inv_tau = 1.0 / max(float(tau_c_hours), 1e-6)
 
-    # Schur product of two strictly positive-definite kernels (Matern-1/2 x OU)
-    C = np.exp(-ds_perp * inv_lam - dt_adv_h * inv_tau)
+    C = np.exp(-ds_perp_au * inv_lam - dt_adv_h * inv_tau)
     C = 0.5 * (C + C.T)
     np.fill_diagonal(C, 1.0)
 
-    # Cholesky factorization with tiny numerical jitter if probes overlap exactly
     try:
         L = np.linalg.cholesky(C)
     except np.linalg.LinAlgError:
-        C_reg = C + 1e-10 * np.eye(n)
-        L = np.linalg.cholesky(C_reg)
+        L = np.linalg.cholesky(C + 1e-10 * np.eye(n))
 
     return C, L
 
 
 def _lognormal_logfield_psd(n_buf, dt, t_integral, lambda2):
     """
-    Discrete real-FFT power spectrum of the stationary Gaussian log-field omega(t)
-    with Polya-positive-definite logarithmic covariance:
+    Real-FFT power spectrum of the stationary Gaussian log-field omega(t) with
+    Polya-positive-definite logarithmic covariance truncated at integral scale T_L:
         C_omega(tau) = lambda^2 * max(0, ln(T_L / (|tau| + dt)))
-    Strictly stationary, zero dyadic artifacts, independent of window length N.
+    Guarantees strict stationarity, zero dyadic artifacts, and exact N-invariance.
     """
     k = np.arange(n_buf)
     lag_steps = np.minimum(k, n_buf - k)
@@ -125,10 +122,10 @@ def _lognormal_logfield_psd(n_buf, dt, t_integral, lambda2):
 
 def _generate_confined_p_model_1d(n_buf, dt, t_integral, p_sim, rng):
     """
-    Binomial multiplicative cascade (p-model) strictly confined to blocks of
-    dyadic length L_b = 2^floor(log2(T_L / dt)) <= T_break, tiled across the
-    buffer with independent realizations and a uniform random circular shift
-    to remove dyadic grid anchoring and N-dependence.
+    Binomial multiplicative cascade (p-model) strictly confined to dyadic blocks
+    of length L_b = 2^floor(log2(T_L / dt)) <= T_break, tiled across the buffer
+    with independent realizations and a uniform random circular shift to eliminate
+    dyadic grid anchoring and window-length (N) dependence.
     """
     n_steps = max(1, int(np.floor(np.log2(max(t_integral / dt, 2.0)))))
     block_len = 2 ** n_steps
@@ -169,11 +166,12 @@ def generate_correlated_turbulent_fields(
 ):
     """
     Generates an array of shape (num_probes, n_points) of spectrally shaped,
-    multifractal intermittent turbulent time series with exact marginal PSD,
-    exact marginal intermittency statistics (independent of N and anchored to
-    t_integral <= T_break), and prescribed inter-node advective correlation C = L L^T.
-
-    All random streams are spawned via SeedSequence so no seed is ever reused.
+    multifractal intermittent time series with:
+      - Exact marginal fractional PSD envelope P(f);
+      - Stationary intermittency confined to scales tau <= t_integral (N-invariant);
+      - Advective inter-node spatial correlation C = L L^T and sub-sample Fourier
+        radial advection lag shifts[i] on a padded buffer (zero circular wrap-around).
+    All PRNG streams are spawned independently from seed_seq.
     """
     if variance <= 0.0:
         return np.zeros((num_probes, n_points), dtype=float)
@@ -196,23 +194,21 @@ def generate_correlated_turbulent_fields(
         p_f[1:] = rfreqs[1:] ** (-5.0 / 3.0)
     sqrt_p_f = np.sqrt(p_f)
 
-    # Spawn strictly independent generators for measure and Gaussian white noise
+    # Strictly independent spawned PRNG streams for measure and Gaussian white noise
     child_seeds = seed_seq.spawn(2 * num_probes)
     rng_meas = [np.random.default_rng(child_seeds[i]) for i in range(num_probes)]
     rng_eta = [np.random.default_rng(child_seeds[num_probes + i]) for i in range(num_probes)]
 
-    # Independent Gaussian white innovations eta_j
     eta_indep = np.vstack([r.standard_normal(n_buf) for r in rng_eta])
 
     if cascade_model == "lognormal":
         s_omega, c0 = _lognormal_logfield_psd(n_buf, dt, t_integral, intermittency_param)
         sqrt_s_omega = np.sqrt(s_omega)
 
-        # Independent Gaussian white drivers for the log-field omega_j
         w_indep = np.vstack([r.standard_normal(n_buf) for r in rng_meas])
 
-        # Mix underlying Gaussian fields via Cholesky factor L:
-        # Marginally, every probe i retains exact unit variance and exact C_omega(tau)!
+        # Cholesky mixing of underlying Gaussian drivers preserves exact marginal
+        # variance, PSD, AND all higher-order multifractal moments zeta_q!
         w_corr = chol_L @ w_indep
         eta_corr = chol_L @ eta_indep
 
@@ -220,14 +216,13 @@ def generate_correlated_turbulent_fields(
         for i in range(num_probes):
             if intermittency_param > 0.0:
                 omega_i = np.fft.irfft(np.fft.rfft(w_corr[i]) * sqrt_s_omega, n=n_buf)
-                # E[exp(2*omega - 2*c0)] = 1 -> exact unit variance white noise
+                # E[exp(2*omega - 2*c0)] = 1 -> exact unit variance white process
                 mod_i = np.exp(omega_i - c0)
             else:
                 mod_i = 1.0
             delta_xi[i] = eta_corr[i] * mod_i
     else:
         # Confined random-shifted binomial p-model
-        eta_corr = chol_L @ eta_indep
         delta_xi_indep = np.empty((num_probes, n_buf), dtype=float)
         for i in range(num_probes):
             if intermittency_param > 0.5:
@@ -237,10 +232,13 @@ def generate_correlated_turbulent_fields(
                 delta_xi_indep[i] = eta_indep[i] * np.sqrt(mu_i)
             else:
                 delta_xi_indep[i] = eta_indep[i]
-        # Apply spatial correlation across probes (identity when probes are far apart)
-        delta_xi = chol_L @ delta_xi_indep if not np.allclose(chol_L, np.eye(num_probes)) else delta_xi_indep
+        delta_xi = (
+            chol_L @ delta_xi_indep
+            if not np.allclose(chol_L, np.eye(num_probes))
+            else delta_xi_indep
+        )
 
-    # Fractional spectral coloring + sub-sample advective time shift in Fourier space
+    # Fractional spectral coloring + exact sub-sample advective time shift
     start = (n_buf - n_points) // 2
     end = start + n_points
     out = np.empty((num_probes, n_points), dtype=float)
@@ -248,7 +246,7 @@ def generate_correlated_turbulent_fields(
     for i in range(num_probes):
         spec = np.fft.rfft(delta_xi[i]) * sqrt_p_f
         spec[0] = 0.0
-        # Shift signal by +shifts[i] seconds: F{x(t - dt_i)} = X(f) * exp(-i 2 pi f dt_i)
+        # Shift signal by +shifts[i]: x_i(t) = x(t - shifts[i])
         phase = np.exp(-1j * 2.0 * np.pi * rfreqs * shifts[i])
         phase[-1] = 1.0  # Keep Nyquist bin real
         comp_buf = np.fft.irfft(spec * phase, n=n_buf)
@@ -271,8 +269,7 @@ def _longest_contiguous_true_slice(mask):
     diffs = np.diff(padded.astype(int))
     starts = np.where(diffs == 1)[0]
     ends = np.where(diffs == -1)[0]
-    lengths = ends - starts
-    best = int(np.argmax(lengths))
+    best = int(np.argmax(ends - starts))
     return int(starts[best]), int(ends[best])
 
 
@@ -281,9 +278,8 @@ def compute_structure_functions_and_flatness(
 ):
     """
     Computes scale-dependent flatness F(tau) and structure functions S_q(tau),
-    strictly restricting increment pairs (t, t + tau) to the stationary mask when
-    provided, and fits scaling exponents zeta_q over the inertial range
-    tau in [2*dt, 0.4*t_break].
+    restricting increment pairs (t, t + tau) to the stationary mask when provided,
+    and fits scaling exponents zeta_q over the inertial range tau in [2*dt, 0.4*t_break].
     """
     n_tau = len(tau_steps)
     n_q = len(q_values)
@@ -307,7 +303,6 @@ def compute_structure_functions_and_flatness(
             for qi, q in enumerate(q_values):
                 sq[qi, k] = np.mean(abs_inc ** q)
 
-    # Fit zeta_q over the inertial range [2*dt, 0.4*t_break]
     tau_sec = tau_steps * dt
     fit_mask = (tau_sec >= 2.0 * dt) & (tau_sec <= max(0.4 * t_break, 8.0 * dt))
     zeta_q = np.full(n_q, np.nan, dtype=float)
@@ -327,16 +322,12 @@ def compute_psd_segment(x, dt, mask=None):
     """
     if mask is not None:
         s0, s1 = _longest_contiguous_true_slice(mask)
-        if (s1 - s0) >= 256:
-            x_seg = x[s0:s1]
-        else:
-            x_seg = x
+        x_seg = x[s0:s1] if (s1 - s0) >= 256 else x
     else:
         x_seg = x
 
     n_seg = len(x_seg)
     x_zero = x_seg - np.mean(x_seg)
-    # Apply mild cosine taper (Hann) only when analyzing a truncated sub-segment
     if mask is not None and n_seg < len(x):
         win = np.hanning(n_seg)
         win_norm = np.mean(win ** 2)
@@ -351,7 +342,6 @@ def compute_psd_segment(x, dt, mask=None):
 
 
 def calculate_probe_metrics(
-    dt,
     b_mag,
     bx,
     by,
@@ -373,21 +363,19 @@ def calculate_probe_metrics(
     stationary_mask,
 ):
     """
-    Physical metrics for each probe:
+    Physical diagnostics for each probe on the longest contiguous stationary segment:
       - Mean proton plasma beta <beta_p>
-      - Signed normalized cross-helicity sigma_c and Alfven ratio r_A (computed
-        rigorously in Alfven units on the transverse components over stationary plasma)
-      - Measured zeta_4 exponent
-      - Drag-Based Model (DBM) transit time prediction to 1 au
+      - Signed normalized cross-helicity sigma_c and Alfven ratio r_A (strictly in
+        Alfven units on the transverse components)
+      - Measured zeta_4 scaling exponent
+      - Drag-Based Model (DBM) transit time forecast to 1 au
     """
     beta_profile = BETA_CONV * (n_density * t_temperature) / (b_mag ** 2 + 1e-12)
 
-    # Evaluate transverse fluctuations in Alfven units on the stationary background
     s0, s1 = _longest_contiguous_true_slice(stationary_mask)
     if (s1 - s0) < 64:
         s0, s1 = 0, len(b_mag)
 
-    # Project onto local transverse axes (u_perp1, u_perp2 = z)
     db_p1 = (bx[s0:s1] - np.mean(bx[s0:s1])) * u_p1_x[s0:s1] + (by[s0:s1] - np.mean(by[s0:s1])) * u_p1_y[s0:s1]
     db_p2 = bz[s0:s1] - np.mean(bz[s0:s1])
     dv_p1 = (vx[s0:s1] - np.mean(vx[s0:s1])) * u_p1_x[s0:s1] + (vy[s0:s1] - np.mean(vy[s0:s1])) * u_p1_y[s0:s1]
@@ -404,11 +392,9 @@ def calculate_probe_metrics(
     sigma_c = (2.0 * cross) / (ev + eb) if (ev + eb) > 0.0 else 0.0
     r_alfven_meas = ev / eb if eb > 0.0 else np.nan
 
-    # DBM transit time prediction to 1 au
     if flux_rope.lower() == "y" and np.any(cme_mask):
         v0_cme = float(np.mean(vx[cme_mask]))
         w_bg = float(np.mean(vx[~cme_mask]))
-
         dist_to_go = (1.0 - r_au) * AU_TO_KM
 
         def dbm_root(t):
@@ -446,7 +432,7 @@ def calculate_probe_metrics(
 
 
 def default_config(r_probes=None, lon_probes=None, lat_probes=None):
-    """Returns a complete default configuration dictionary matching the revised paper."""
+    """Returns a complete default configuration dictionary calibrated to solar-wind observations."""
     if r_probes is None:
         r_probes = list(DEFAULT_SHIELD_R_AU)
     if lon_probes is None:
@@ -471,11 +457,11 @@ def default_config(r_probes=None, lon_probes=None, lat_probes=None):
             "n_points": 8192,
             "dt": 60.0,
             "cascade_model": "lognormal",   # 'lognormal' (Bacry-Muzy) or 'p_model_confined'
-            "lambda2": 0.05,                # Continuous log-normal intermittency parameter
-            "p_param": 0.65,                # Confined binomial p_sim parameter
+            "lambda2": 0.02,                # Calibrated solar-wind intermittency (zeta_4 = 1.253)
+            "p_param": 0.60,                # Calibrated binomial p_sim (zeta_4 = 1.277 ~ p_RSH=0.70)
             "t_break": 3600.0,              # Spectral break / inertial integral scale [s]
-            "enable_advective_corr": True,  # Inter-node advective correlation along Parker spiral
-            "lambda_perp_au": 0.015,        # Transverse correlation length [au]
+            "enable_advective_corr": True,  # Radial advective inter-node correlation
+            "lambda_perp_au": 0.015,        # Transverse correlation length at 1 au [au]
             "tau_c_hours": 12.0,            # Eddy-turnover decorrelation time [h]
             "use_fixed_seed": "y",
             "fixed_seed_value": 42,
@@ -509,7 +495,7 @@ def default_config(r_probes=None, lon_probes=None, lat_probes=None):
         "cme": {
             "fr_amp_max": 12.0,             # Axial B_MC,0 at 1 au [nT]
             "fr_dur_max_h": 15.0,           # Central crossing duration at 1 au [h]
-            "fr_expansion_speed": 40.0,     # Expansion speed V_exp [km/s]
+            "fr_expansion_speed": 40.0,     # Radial expansion speed V_exp [km/s]
             "fr_density_dip": 0.5,          # MC core density fraction
             "fr_temp_dip": 0.3,             # MC core temperature fraction
             "helicity": 1,                  # Magnetic chirality H = +1 or -1
@@ -521,8 +507,8 @@ def default_config(r_probes=None, lon_probes=None, lat_probes=None):
             "shock_cme_width_pts": 4.0,
             "cme_shock_efficiency": 0.6,
             "sheath_var_amp": 4.0,          # Sheath variance amplification Gamma_sheath
-            "sheath_lambda2": 0.09,         # Distinct intrinsic sheath intermittency lambda^2_sheath
-            "sheath_p_param": 0.72,         # Distinct intrinsic sheath p_sim (if binomial mode)
+            "sheath_lambda2": 0.05,         # Distinct intrinsic sheath intermittency lambda^2_sheath
+            "sheath_p_param": 0.68,         # Distinct intrinsic sheath p_sim (if binomial mode)
             "cme_sheath_t_scale": 1.3,      # Additional sheath heating factor
             "mc_var_quench": 0.09,          # MC variance quenching factor eta_quench (amp x 0.3)
             "lambda_cme_deg": 3.0,          # Propagation latitude [deg]
@@ -546,7 +532,7 @@ def default_config(r_probes=None, lon_probes=None, lat_probes=None):
 def run_simulation(cfg):
     """
     Executes the multi-point, multiscale synthetic heliospheric simulation.
-    Fully deterministic given fixed_seed_value via numpy SeedSequence.
+    100% deterministic given fixed_seed_value via named numpy SeedSequence streams.
     """
     sim = cfg["simulation"]
     bg = cfg["background"]
@@ -569,26 +555,29 @@ def run_simulation(cfg):
     time_sec = t_array * dt
     time_hours = time_sec / 3600.0
 
-    # Dyadic lag grid for structure functions and flatness
     n_tau = max(1, int(np.log2(n_points)) - 2)
     tau_steps = 2 ** np.arange(n_tau)
     tau_minutes = tau_steps * (dt / 60.0)
     q_values = np.array([1, 2, 3, 4, 5, 6], dtype=float)
     zeta_q_theory = theoretical_zeta_q(q_values, cascade_model, interm_param)
 
-    # Master SeedSequence -> strictly independent spawned streams
+    # Master SeedSequence -> named strictly independent child streams (never exhausted)
     if sim["use_fixed_seed"] == "y":
         master_seed = int(sim["fixed_seed_value"])
     else:
         master_seed = int(time.time_ns() % (2 ** 31 - 1))
     master_ss = np.random.SeedSequence(master_seed)
 
-    # Spawn independent child SeedSequences for every physical stochastic process
-    stream_seeds = master_ss.spawn(24)
-    seed_iter = iter(stream_seeds)
+    stream_names = [
+        "gb_par_f", "db_p1_f", "db_p2_f", "dw_p1_f", "dw_p2_f", "dv_par_f", "gn_f", "gt_f",
+        "gb_par_s", "db_p1_s", "db_p2_s", "dw_p1_s", "dw_p2_s", "dv_par_s", "gn_s", "gt_s",
+        "sh_bx", "sh_by", "sh_bz", "sh_vx", "sh_vy", "sh_vz", "sh_gn", "sh_gt",
+        "cme_drag",
+    ]
+    seeds = dict(zip(stream_names, master_ss.spawn(len(stream_names))))
 
     # ------------------------------------------------------------------
-    # 2.1 Corotating Arrival Lags & Inter-Node Spatial Correlation C_ij
+    # 2.1 Arrival Lags (Corotating vs Radial Advection) & Matrix C_ij
     # ------------------------------------------------------------------
     has_cir = flg["include_shock"].lower() == "y"
     has_hcs = flg["include_hcs"].lower() == "y"
@@ -603,53 +592,53 @@ def run_simulation(cfg):
     lon_wrapped = (lon_probes + 180.0) % 360.0 - 180.0
     tan_tilt = np.tan(np.radians(cfg["cir_shock"].get("si_tilt_deg", 0.0)))
 
-    # Exact corotating arrival time offset Delta_t_i relative to (1 au, lon=0, lat=0):
-    #   r_i < 1 au -> arrives EARLIER (Delta_t_i < 0)
-    #   lon_i < 0 (solar East / trailing Earth) -> arrives EARLIER (Delta_t_i < 0)
-    #   lon_i > 0 (solar West / leading Earth)  -> arrives LATER   (Delta_t_i > 0)
+    # Radial advection lag for frozen-in plasma parcels (Taylor's hypothesis):
+    #   r_i < 1 au -> arrives earlier (Delta_t_adv < 0)
+    #   r_i > 1 au -> arrives later   (Delta_t_adv > 0)
+    delta_t_adv_sec = ((r_probes - 1.0) * AU_TO_KM) / v_avg_ref
+
+    # Corotating arrival lag for Archimedean-spiral macroscopic structures (CIR, HCS)
+    # in prograde counterclockwise ecliptic longitude phi:
+    #   Delta_t_corot_i = (r_i - 1)*L_au/V_ref + phi_i/Omega + tan(gamma_tilt)*theta_i/Omega
     delta_t_corot_sec = (
-        ((r_probes - 1.0) * AU_TO_KM) / v_avg_ref
+        delta_t_adv_sec
         + np.radians(lon_wrapped) / omega_sun
         + (tan_tilt * np.radians(lat_probes)) / omega_sun
     )
     mid_delay_sec = 0.5 * (np.max(delta_t_corot_sec) + np.min(delta_t_corot_sec))
 
-    # Reference arrival times at (1 au, lon=0) chosen to center the constellation
     t_si_ref_sec = 0.5 * (n_points * dt) - mid_delay_sec
     if has_cir:
         t_hcs_ref_sec = t_si_ref_sec - cfg["hcs"]["hcs_si_offset_h"] * 3600.0
     else:
         t_hcs_ref_sec = 0.5 * (n_points * dt) - mid_delay_sec
 
-    # Inter-node spatial correlation matrix C_ij & Cholesky factor L
+    # Inter-node radial advective spatial correlation matrix C_ij & Cholesky factor L
     corr_matrix, chol_L = compute_spatial_correlation_matrix(
         r_probes,
         lon_probes,
         lat_probes,
         v_avg_ref,
-        omega_sun,
         sim["lambda_perp_au"],
         sim["tau_c_hours"],
         enable_corr=bool(sim["enable_advective_corr"]),
     )
 
     # ------------------------------------------------------------------
-    # 2.2 Multi-Point Correlated Turbulent Field Synthesis (at 1 au)
+    # 2.2 Multi-Point Advectively Correlated Turbulent Field Synthesis
     # ------------------------------------------------------------------
-    # Fast & slow 1 au magnetic variances partitioned by compressibility C_B
     var_b_par_f = bg["mag_comp_fast"] * bg["var_b_tot"]
     var_b_perp_f = 0.5 * (1.0 - bg["mag_comp_fast"]) * bg["var_b_tot"]
     var_b_par_s = bg["mag_comp_slow"] * bg["var_b_tot"]
     var_b_perp_s = 0.5 * (1.0 - bg["mag_comp_slow"]) * bg["var_b_tot"]
 
-    # Unit-variance helper call for fast (has_break=True) and slow (has_break=False)
-    def gen_bank(variance, has_break, custom_interm=None):
+    def gen_bank(stream_key, variance, has_break, custom_interm=None):
         ip = interm_param if custom_interm is None else custom_interm
         return generate_correlated_turbulent_fields(
             num_probes=num_probes,
             n_points=n_points,
             dt=dt,
-            time_shifts_sec=delta_t_corot_sec,
+            time_shifts_sec=delta_t_adv_sec,
             chol_L=chol_L,
             f_break=f_break,
             t_integral=t_break,
@@ -657,60 +646,57 @@ def run_simulation(cfg):
             intermittency_param=ip,
             variance=variance,
             has_break=has_break,
-            seed_seq=next(seed_iter),
+            seed_seq=seeds[stream_key],
         )
 
     need_fast = has_cir or (flg["wind_type"].lower() == "fast")
     need_slow = has_cir or (flg["wind_type"].lower() == "slow")
     zeros_bank = np.zeros((num_probes, n_points), dtype=float)
 
-    # Fast regime fields (unit-variance g-fields for log-normal scalars, physical for B & v)
     if need_fast:
-        db_par_f = gen_bank(var_b_par_f, True)
-        db_p1_f = gen_bank(var_b_perp_f, True)
-        db_p2_f = gen_bank(var_b_perp_f, True)
-        # Independent orthogonal velocity components w_perp (same variance/PSD/intermittency as db_perp!)
-        dw_p1_f = gen_bank(var_b_perp_f, True)
-        dw_p2_f = gen_bank(var_b_perp_f, True)
+        gb_par_f = gen_bank("gb_par_f", 1.0, True)
+        db_p1_f = gen_bank("db_p1_f", var_b_perp_f, True)
+        db_p2_f = gen_bank("db_p2_f", var_b_perp_f, True)
+        # Independent transverse w_perp with identical PSD, variance & intermittency as db_perp
+        dw_p1_f = gen_bank("dw_p1_f", var_b_perp_f, True)
+        dw_p2_f = gen_bank("dw_p2_f", var_b_perp_f, True)
         # Independent compressive parallel velocity fluctuation
-        dv_par_f = gen_bank(bg["var_v_par"], True)
+        dv_par_f = gen_bank("dv_par_f", bg["var_v_par"], True)
         # Unit-variance log-normal drivers for n and T
-        gn_f = gen_bank(1.0, True)
-        gt_f = gen_bank(1.0, True)
+        gn_f = gen_bank("gn_f", 1.0, True)
+        gt_f = gen_bank("gt_f", 1.0, True)
     else:
-        db_par_f = db_p1_f = db_p2_f = dw_p1_f = dw_p2_f = dv_par_f = gn_f = gt_f = zeros_bank
+        gb_par_f = db_p1_f = db_p2_f = dw_p1_f = dw_p2_f = dv_par_f = gn_f = gt_f = zeros_bank
 
-    # Slow regime fields
     if need_slow:
-        db_par_s = gen_bank(var_b_par_s, False)
-        db_p1_s = gen_bank(var_b_perp_s, False)
-        db_p2_s = gen_bank(var_b_perp_s, False)
-        dw_p1_s = gen_bank(var_b_perp_s, False)
-        dw_p2_s = gen_bank(var_b_perp_s, False)
-        dv_par_s = gen_bank(bg["var_v_par"], False)
-        gn_s = gen_bank(1.0, False)
-        gt_s = gen_bank(1.0, False)
+        gb_par_s = gen_bank("gb_par_s", 1.0, False)
+        db_p1_s = gen_bank("db_p1_s", var_b_perp_s, False)
+        db_p2_s = gen_bank("db_p2_s", var_b_perp_s, False)
+        dw_p1_s = gen_bank("dw_p1_s", var_b_perp_s, False)
+        dw_p2_s = gen_bank("dw_p2_s", var_b_perp_s, False)
+        dv_par_s = gen_bank("dv_par_s", bg["var_v_par"], False)
+        gn_s = gen_bank("gn_s", 1.0, False)
+        gt_s = gen_bank("gt_s", 1.0, False)
     else:
-        db_par_s = db_p1_s = db_p2_s = dw_p1_s = dw_p2_s = dv_par_s = gn_s = gt_s = zeros_bank
+        gb_par_s = db_p1_s = db_p2_s = dw_p1_s = dw_p2_s = dv_par_s = gn_s = gt_s = zeros_bank
 
-    # Dedicated colored intermittent turbulent bank for CME sheath (distinct intrinsic intermittency!)
+    # Dedicated colored intermittent turbulent bank for CME sheath (distinct intrinsic intermittency)
     if has_cme:
         cme_cfg = cfg["cme"]
         sheath_ip = float(
             cme_cfg["sheath_lambda2"] if cascade_model == "lognormal" else cme_cfg["sheath_p_param"]
         )
-        sh_bx_bank = gen_bank(1.0, False, custom_interm=sheath_ip)
-        sh_by_bank = gen_bank(1.0, False, custom_interm=sheath_ip)
-        sh_bz_bank = gen_bank(1.0, False, custom_interm=sheath_ip)
-        sh_vx_bank = gen_bank(1.0, False, custom_interm=sheath_ip)
-        sh_vy_bank = gen_bank(1.0, False, custom_interm=sheath_ip)
-        sh_vz_bank = gen_bank(1.0, False, custom_interm=sheath_ip)
-        sh_gn_bank = gen_bank(1.0, False, custom_interm=sheath_ip)
-        sh_gt_bank = gen_bank(1.0, False, custom_interm=sheath_ip)
+        sh_bx_bank = gen_bank("sh_bx", 1.0, False, custom_interm=sheath_ip)
+        sh_by_bank = gen_bank("sh_by", 1.0, False, custom_interm=sheath_ip)
+        sh_bz_bank = gen_bank("sh_bz", 1.0, False, custom_interm=sheath_ip)
+        sh_vx_bank = gen_bank("sh_vx", 1.0, False, custom_interm=sheath_ip)
+        sh_vy_bank = gen_bank("sh_vy", 1.0, False, custom_interm=sheath_ip)
+        sh_vz_bank = gen_bank("sh_vz", 1.0, False, custom_interm=sheath_ip)
+        sh_gn_bank = gen_bank("sh_gn", 1.0, False, custom_interm=sheath_ip)
+        sh_gt_bank = gen_bank("sh_gt", 1.0, False, custom_interm=sheath_ip)
 
-        # Setup CME 1 au reference kinematics & DBM drag parameter
         t_center_1au_sec = 0.5 * (n_points * dt)
-        rng_drag = np.random.default_rng(next(seed_iter))
+        rng_drag = np.random.default_rng(seeds["cme_drag"])
         mean_drag_fast, std_drag_fast = 1.39e-7, 0.45e-7
         mean_drag_slow, std_drag_slow = 0.67e-7, 0.12e-7
         if has_cir:
@@ -730,11 +716,11 @@ def run_simulation(cfg):
     else:
         v0_cme, w_bg_1au, gamma_drag = np.nan, np.nan, np.nan
 
-    # Output containers
     keys_list = [
         "cme_mask", "stationary_mask", "cme_bounds", "hcs_time", "sheath_bounds",
         "bx", "by", "bz", "b", "vx", "vy", "vz", "v", "n_density", "t_temperature",
-        "psd_freqs", "psd_com_b", "psd_dir_b", "psd_dir_v", "psd_rho", "psd_t", "mag_comp",
+        "p_tot_macro", "psd_freqs", "psd_com_b", "psd_dir_b", "psd_dir_v",
+        "psd_rho", "psd_t", "mag_comp",
         "flatness_b", "flatness_v", "flatness_rho", "flatness_t",
         "zeta_q_b", "zeta_q_v", "zeta_q_rho", "zeta_q_t",
         "y_ref_b_53", "y_ref_b_1", "y_ref_v_53", "y_ref_v_1",
@@ -757,28 +743,26 @@ def run_simulation(cfg):
         sheath_bounds_h_i = (np.nan, np.nan)
         hcs_time_h_i = np.nan
 
-        # 1 au reference time coordinate mapped to probe i
         t_ref_sec_i = time_sec - delta_t_corot_sec[i]
 
         # Bimodal transition operator chi(t) in [0, 1]
         if has_cir:
             w_s_sec = cfg["cir_shock"]["shock_width_pts"] * dt
             chi_i = 0.5 * (1.0 + np.tanh((t_ref_sec_i - t_si_ref_sec) / w_s_sec))
-            # Mask non-stationary CIR transition for turbulence diagnostics
             stationary_mask_i &= (chi_i < 0.02) | (chi_i > 0.98)
         else:
             chi_i = np.ones(n_points) if flg["wind_type"].lower() == "fast" else np.zeros(n_points)
 
         one_m_chi = 1.0 - chi_i
 
-        # 1 au macroscopic background profiles
+        # 1 au macroscopic profiles
         v_sw_i = bg["v_slow_target"] * one_m_chi + bg["v_fast_target"] * chi_i
         n_0_1au = bg["n_slow_target"] * one_m_chi + bg["n_fast_target"] * chi_i
         t_0_1au = bg["t_slow_target"] * one_m_chi + bg["t_fast_target"] * chi_i
         r_A_i = bg["alfven_ratio_slow"] * one_m_chi + bg["alfven_ratio_fast"] * chi_i
         rho_vb_i = bg["corr_vb_slow"] * one_m_chi + bg["corr_vb_fast"] * chi_i
 
-        # Macroscopic radial expansion scalings from 1 au to r_i
+        # Macroscopic & WKB radial expansion laws from 1 au to r_i
         scale_r2 = (1.0 / r_i) ** 2          # B_r, n_0, empirical db_par
         scale_r15 = (1.0 / r_i) ** 1.5       # Exact WKB transverse magnetic db_perp
         scale_r1 = 1.0 / r_i                 # B_phi
@@ -788,7 +772,7 @@ def run_simulation(cfg):
         n_profile_i = n_0_1au * scale_r2
         t_profile_i = t_0_1au * scale_t
 
-        # Exact stationary Parker spiral satisfying div(B0) = 0 and B_phi / B_r = -Omega*r / V
+        # Exact stationary Parker spiral (div B0 = 0, B_phi / B_r = -Omega*r / V)
         psi_1au = np.arctan((omega_sun * AU_TO_KM) / v_sw_i)
         b0_r_1au = bg["b0_mag"] * np.cos(psi_1au)
         b0_phi_1au = -bg["b0_mag"] * np.sin(psi_1au)
@@ -797,8 +781,9 @@ def run_simulation(cfg):
         b0_y_i = b0_phi_1au * scale_r1
         b0_z_i = np.zeros(n_points)
 
-        # Localized CIR compression operator: Gamma_CIR(t) = 1 + (r_c - 1) * sech^2((t - t_SI)/w_CIR)
-        # Strictly -> 1 in both asymptotic slow and fast streams!
+        # Strictly localized CIR compression operator:
+        #   Gamma_CIR(t) = 1 + (r_c - 1) * sech^2((t - t_SI)/w_CIR)
+        # Approaches 1 identically in both asymptotic slow and fast wind states.
         if has_cir:
             r_c = float(cfg["cir_shock"]["compression_ratio_shock"])
             w_cir_sec = float(cfg["cir_shock"]["cir_comp_width_pts"]) * dt
@@ -811,15 +796,16 @@ def run_simulation(cfg):
         else:
             gamma_cir_i = np.ones(n_points)
 
+        n_bg_pre_hps = n_profile_i.copy()
+
         # Local field-aligned right-handed orthonormal basis (u_par, u_perp1, u_perp2)
         b0_mag_i = np.sqrt(b0_x_i ** 2 + b0_y_i ** 2 + b0_z_i ** 2)
         u_par_x = b0_x_i / b0_mag_i
         u_par_y = b0_y_i / b0_mag_i
-        # Orthogonal in-ecliptic vector u_perp1 = e_z x u_par = (-u_par_y, u_par_x, 0)
         u_p1_x = -u_par_y
         u_p1_y = u_par_x
 
-        # HCS polarity function Pi(t) in [-1, 1] and exact total-pressure-balanced HPS
+        # HCS polarity reversal Pi(t) in [-1, 1] and exact total-pressure-balanced HPS
         if has_hcs:
             w_hcs_sec = cfg["hcs"]["hcs_width_pts"] * dt
             w_hps_sec = cfg["hcs"]["hps_width_pts"] * dt
@@ -829,13 +815,14 @@ def run_simulation(cfg):
             pi_hcs_i = -np.tanh((t_ref_sec_i - t_hcs_ref_sec) / w_hcs_sec)
             hps_gauss = np.exp(-0.5 * ((t_ref_sec_i - t_hcs_ref_sec) / w_hps_sec) ** 2)
 
-            # Local unperturbed proton plasma beta_0(t, r_i)
             beta_0_i = BETA_CONV * (n_profile_i * t_profile_i) / (b0_mag_i ** 2 + 1e-12)
-
-            # Exact total pressure balance: n_HPS * kB * T_HPS + (Pi * B0)^2/(2 mu0) = n0*kB*T0 + B0^2/(2 mu0)
             t_hps_factor = np.maximum(1.0 - delta_hps * hps_gauss, 0.05)
+
+            # Exact total pressure balance: n_HPS*kB*T_HPS + (Pi*B0)^2/(2 mu0) = n0*kB*T0 + B0^2/(2 mu0)
             t_profile_i = t_profile_i * t_hps_factor
-            n_profile_i = n_profile_i * (1.0 / t_hps_factor) * (1.0 + (1.0 - pi_hcs_i ** 2) / np.maximum(beta_0_i, 0.02))
+            n_profile_i = n_profile_i * (1.0 / t_hps_factor) * (
+                1.0 + (1.0 - pi_hcs_i ** 2) / np.maximum(beta_0_i, 1e-6)
+            )
 
             zero_x = np.where(np.diff(np.sign(pi_hcs_i)))[0]
             if len(zero_x) > 0:
@@ -845,11 +832,14 @@ def run_simulation(cfg):
         else:
             pi_hcs_i = np.ones(n_points)
 
+        # Macroscopic total pressure P_tot = n*kB*T + (Pi*B0)^2/(2*mu0) [pPa] for diagnostics
+        p_tot_macro_i = (n_profile_i * 1e6 * K_B * t_profile_i + ((pi_hcs_i * b0_mag_i * 1e-9) ** 2) / (2.0 * MU_0)) * 1e12
+
         # Variance-preserving blending of fast & slow turbulent cascades
         s_f = np.sqrt(chi_i)
         s_s = np.sqrt(one_m_chi)
 
-        db_par_i = (db_par_f[i] * s_f + db_par_s[i] * s_s) * scale_r2
+        gb_par_i = gb_par_f[i] * s_f + gb_par_s[i] * s_s
         db_p1_i = (db_p1_f[i] * s_f + db_p1_s[i] * s_s) * scale_r15 * gamma_cir_i
         db_p2_i = (db_p2_f[i] * s_f + db_p2_s[i] * s_s) * scale_r15 * gamma_cir_i
 
@@ -861,15 +851,15 @@ def run_simulation(cfg):
         gt_i = gt_f[i] * s_f + gt_s[i] * s_s
 
         # Convert transverse magnetic fluctuations to Alfven units [km/s] using local background density
-        # Under WKB: db_perp ~ r^-3/2, sqrt(n_0) ~ r^-1  ==>  db_A,perp ~ r^-1/2 automatically!
-        inv_sqrt_n_bg = ALFVEN_CONV / np.sqrt(np.maximum(n_0_1au * scale_r2, 1e-6))
+        # Under WKB: db_perp ~ r^-3/2 and sqrt(n_0) ~ r^-1 => db_A,perp ~ r^-1/2 automatically!
+        inv_sqrt_n_bg = ALFVEN_CONV / np.sqrt(np.maximum(n_bg_pre_hps, 1e-6))
         db_a1_i = db_p1_i * inv_sqrt_n_bg
         db_a2_i = db_p2_i * inv_sqrt_n_bg
         dw_a1_i = dw_p1_b * inv_sqrt_n_bg
         dw_a2_i = dw_p2_b * inv_sqrt_n_bg
 
-        # Rigorous Eq. 19: Alfvenic coupling in Alfven units, transverse-only,
-        # with explicit outward-wave polarity sign -Pi(t) (reverses cleanly across HCS!)
+        # Rigorous Eq. 19: Alfvenic coupling strictly in Alfven units on transverse modes only,
+        # with explicit outward-propagating polarity sign -Pi(t) (reverses across HCS!)
         sqrt_rA = np.sqrt(r_A_i)
         sqrt_1m_rho2 = np.sqrt(np.maximum(1.0 - rho_vb_i ** 2, 0.0))
 
@@ -882,7 +872,7 @@ def run_simulation(cfg):
         vz_i = dv_p2_i
 
         # Reconstruct 3D magnetic field via norm-preserving directional projection
-        # with strictly positive log-normal compressive modulus (zero sign flips!)
+        # eliminating spurious 2nd-order compressibility while preserving a finite HCS floor
         b0_signed_x = pi_hcs_i * b0_x_i
         b0_signed_y = pi_hcs_i * b0_y_i
 
@@ -891,33 +881,25 @@ def run_simulation(cfg):
         bz_dir = db_p2_i
         b_dir_mag = np.sqrt(bx_dir ** 2 + by_dir ** 2 + bz_dir ** 2) + 1e-12
 
-        # Apply compressive parallel modulation strictly to the modulus without clipping
-        rel_db_par = db_par_i / (b0_mag_i + 1e-12)
-        var_rel_b = float(np.var(rel_db_par))
-        if var_rel_b > 1e-12:
-            # Exact log-normal positive factor preserving mean 1 and relative variance
-            sig_ln_b = np.sqrt(np.log(1.0 + var_rel_b))
-            g_b_par = rel_db_par / np.sqrt(var_rel_b)
-            mod_factor = np.exp(sig_ln_b * g_b_par - 0.5 * sig_ln_b ** 2)
-        else:
-            mod_factor = np.ones(n_points)
+        var_b_par_local = (var_b_par_f * chi_i + var_b_par_s * one_m_chi) * (scale_r2 ** 2)
+        rel_var_b = var_b_par_local / (b0_mag_i ** 2 + 1e-12)
+        sig_ln_b = np.sqrt(np.log(1.0 + rel_var_b))
+        mod_factor = np.exp(sig_ln_b * gb_par_i - 0.5 * sig_ln_b ** 2)
 
-        # Preserve finite turbulent floor at HCS core (where b0_signed = 0 but bz_dir != 0)
-        b_target_mag = np.sqrt((pi_hcs_i * b0_mag_i) ** 2 + db_p1_i ** 2 + db_p2_i ** 2) * mod_factor
-        # For pure Alfvenic non-HCS wind (C_B=0, Pi=1), keep exact constant modulus |B0|
-        if (not has_hcs) and np.allclose(var_rel_b, 0.0):
-            b_target_mag = b0_mag_i
+        # Outside HCS (Pi^2 = 1): |B| = B_0 * mod_factor (exact spherical polarization for C_B = 0)
+        # At HCS core (Pi = 0):   |B| = |delta b_perp| * mod_factor (smooth finite turbulent floor)
+        b_base_mag = (pi_hcs_i ** 2) * b0_mag_i + (1.0 - pi_hcs_i ** 2) * b_dir_mag
+        b_target_mag = b_base_mag * mod_factor
 
         bx_i = bx_dir * (b_target_mag / b_dir_mag)
         by_i = by_dir * (b_target_mag / b_dir_mag)
         bz_i = bz_dir * (b_target_mag / b_dir_mag)
 
-        # Store background magnetic & velocity fields for clean CME blending
         bx_bg_mean = b0_signed_x.copy()
         by_bg_mean = b0_signed_y.copy()
         bz_bg_mean = np.zeros(n_points)
 
-        # Multiplicative log-normal thermodynamic fields (ZERO clipping, strictly positive!)
+        # Multiplicative log-normal thermodynamic drivers (ZERO clipping, strictly positive!)
         rel_var_n = (bg["var_n_tot"] * (scale_r2 ** 2)) / (n_profile_i ** 2 + 1e-12)
         rel_var_t = (bg["var_t_tot"] * (scale_t ** 2)) / (t_profile_i ** 2 + 1e-12)
         sig_ln_n = np.sqrt(np.log(1.0 + rel_var_n))
@@ -929,13 +911,12 @@ def run_simulation(cfg):
         if has_cme:
             cme_cfg = cfg["cme"]
 
-            # Unit vectors for probe position and CME propagation axis n_CME
             r_hat_i = np.array([
                 np.cos(lat_rad_i) * np.cos(lon_rad_i),
                 np.cos(lat_rad_i) * np.sin(lon_rad_i),
                 np.sin(lat_rad_i),
             ])
-            r_vec_i = r_i * r_hat_i  # [au]
+            r_vec_i = r_i * r_hat_i
 
             lam_cme = np.radians(cme_cfg["lambda_cme_deg"])
             phi_cme = np.radians(cme_cfg["phi_cme_deg"])
@@ -945,14 +926,12 @@ def run_simulation(cfg):
                 np.sin(lam_cme),
             ])
 
-            # Angular offset delta_i from CME nose
             cos_delta = float(np.clip(np.dot(r_hat_i, n_cme), -1.0, 1.0))
             delta_i = float(np.arccos(cos_delta))
             half_w_mc = np.radians(cme_cfg["half_width_cme_deg"])
             half_w_shock = half_w_mc * float(cme_cfg["shock_width_ratio"])
 
-            # Curved front effective apex distance at probe encounter:
-            # r_apex = r_i * [1 + kappa_c * (1 - cos(delta_i))]
+            # Curved front effective apex distance propagated via DBM
             kappa_c = float(cme_cfg["front_curvature"])
             r_eff_au = r_i * (1.0 + kappa_c * (1.0 - cos_delta))
             delta_r_km = (r_eff_au - 1.0) * AU_TO_KM
@@ -977,13 +956,10 @@ def run_simulation(cfg):
             # Local CME orthonormal frame (e_R = n_cme, e_T, e_N)
             z_axis = np.array([0.0, 0.0, 1.0])
             e_T = np.cross(z_axis, n_cme)
-            if np.linalg.norm(e_T) < 1e-8:
-                e_T = np.array([0.0, 1.0, 0.0])
-            else:
-                e_T = e_T / np.linalg.norm(e_T)
+            e_T = np.array([0.0, 1.0, 0.0]) if np.linalg.norm(e_T) < 1e-8 else (e_T / np.linalg.norm(e_T))
             e_N = np.cross(n_cme, e_T)
 
-            # 3D flux-rope axis a_hat(theta, phi) in local CME frame
+            # 3D flux-rope axis a_hat(theta, phi)
             theta_fr = np.radians(cme_cfg["theta_fr_deg"])
             phi_fr = np.radians(cme_cfg["phi_fr_deg"])
             a_hat = (
@@ -993,32 +969,26 @@ def run_simulation(cfg):
             )
             a_hat = a_hat / np.linalg.norm(a_hat)
 
-            # Orthonormal cylindrical basis (e_1 along radial crossing perp to a_hat, e_2 = a_hat x e_1)
+            # Orthonormal cylindrical basis: e_1 perpendicular to a_hat in (n_cme, a_hat) plane, e_2 = a_hat x e_1
             q_vec = n_cme - np.dot(n_cme, a_hat) * a_hat
-            if np.linalg.norm(q_vec) < 1e-6:
-                e_1 = e_T.copy()
-            else:
-                e_1 = q_vec / np.linalg.norm(q_vec)
+            e_1 = e_T.copy() if np.linalg.norm(q_vec) < 1e-6 else (q_vec / np.linalg.norm(q_vec))
             e_2 = np.cross(a_hat, e_1)
             e_2 = e_2 / np.linalg.norm(e_2)
 
-            # Exact self-similar flux-rope radius R_MC [au] and axis-dependent impact parameter p_0,i [au]
+            # Self-similar MC radius R_MC(r) and 3D axis-dependent impact parameter p_0,i = |r_i . e_2|
             r_mc_1au_au = (0.5 * cme_cfg["fr_dur_max_h"] * 3600.0 * v0_cme) / AU_TO_KM
             r_mc_i_au = r_mc_1au_au * r_i
 
-            # Transverse offset from CME nose axis, projected onto normal e_2 perpendicular to (a_hat, n_cme)
             dr_trans = r_vec_i - np.dot(r_vec_i, n_cme) * n_cme
             p0_signed_au = float(np.dot(dr_trans, e_2))
             p0_abs_au = abs(p0_signed_au)
 
-            # Determine whether probe intersects the MC vs only the wider bow-shock/sheath
             hits_mc = (delta_i <= half_w_mc) and (p0_abs_au < r_mc_i_au)
             hits_shock = delta_i <= half_w_shock
 
             if hits_shock:
-                # Lateral shock decay across bow shock angular width
                 shock_lat_decay = np.exp(-0.5 * (delta_i / max(half_w_mc, 1e-4)) ** 2)
-                # Flux conservation B_MC,0 ~ r^-2 (Farrugia 1993; Demoulin & Dasso 2009)
+                # Flux conservation B_MC,0 ~ R^-2 (Farrugia 1993; Demoulin & Dasso 2009)
                 b_mc0_center_i = cme_cfg["fr_amp_max"] * (1.0 / r_i) ** 2
                 cme_strength_i = (b_mc0_center_i * shock_lat_decay) / max(float(np.mean(b0_mag_i)), 0.1)
                 cr_shock_i = float(np.clip(1.2 + cme_strength_i * cme_cfg["cme_shock_efficiency"], 1.05, 3.5))
@@ -1027,7 +997,6 @@ def run_simulation(cfg):
                     chord_half_au = np.sqrt(r_mc_i_au ** 2 - p0_abs_au ** 2)
                     half_dur_sec_i = (chord_half_au * AU_TO_KM) / max(v0_cme, 100.0)
                 else:
-                    # Flank crossing: no MC, only shock & turbulent sheath
                     half_dur_sec_i = 0.0
 
                 cme_start_sec_i = t_center_sec_i - half_dur_sec_i
@@ -1038,12 +1007,7 @@ def run_simulation(cfg):
                 w_sh_sec = max(cme_cfg["shock_cme_width_pts"] * dt, dt)
                 fade_sheath_sec = max(10.0 * dt, 2.0 * w_sh_sec)
 
-                # Smooth C^inf sheath and MC topological masks
-                if hits_mc:
-                    sheath_end_sec_i = cme_start_sec_i
-                else:
-                    # Flank sheath lasts ~1.5x nominal sheath gap
-                    sheath_end_sec_i = shock_time_sec_i + 1.5 * gap_sec_i
+                sheath_end_sec_i = cme_start_sec_i if hits_mc else (shock_time_sec_i + 1.5 * gap_sec_i)
 
                 xi_sheath = 0.5 * (
                     np.tanh((time_sec - shock_time_sec_i) / w_sh_sec)
@@ -1064,17 +1028,15 @@ def run_simulation(cfg):
                 else:
                     xi_mc = np.zeros(n_points)
 
-                # Exclude transient interval from stationary background diagnostics
                 stationary_mask_i &= (time_sec < shock_time_sec_i - 5.0 * w_sh_sec) | (
                     time_sec > max(cme_end_sec_i, sheath_end_sec_i) + 10.0 * dt
                 )
 
-                # Macroscopic shock jump + sheath heating + MC thermodynamic depression
+                # Macroscopic shock jump, sheath compression/heating, and MC thermodynamic depression
                 shock_step = 0.5 * (1.0 + np.tanh((time_sec - shock_time_sec_i) / w_sh_sec))
                 v_jump_i = (cr_shock_i - 1.0) * cme_cfg["cme_v_jump_scale"]
                 vx_i = vx_i + v_jump_i * shock_step * (1.0 - 0.5 * xi_mc)
 
-                # Compress transverse B across shock (localized to sheath, smoothed into MC)
                 shock_b_comp = 1.0 + (cr_shock_i - 1.0) * xi_sheath
                 by_i = by_i * shock_b_comp
                 bz_i = bz_i * shock_b_comp
@@ -1085,12 +1047,10 @@ def run_simulation(cfg):
                 t_profile_i = t_profile_i * (1.0 + (cr_shock_i * cme_cfg["cme_sheath_t_scale"] - 1.0) * xi_sheath)
                 t_profile_i = t_profile_i * (1.0 - xi_mc * (1.0 - cme_cfg["fr_temp_dip"]))
 
-                # Separate intrinsic sheath intermittency + variance amplification Gamma_sheath
-                # (Explicitly decouples variance scaling from intrinsic multifractality!)
+                # Decoupled sheath variance amplification (Gamma_sheath) & intrinsic intermittency (lambda^2_sheath)
                 gamma_sh = max(float(cme_cfg["sheath_var_amp"]), 1.0)
                 eta_q = float(np.clip(cme_cfg["mc_var_quench"], 0.0, 1.0))
 
-                # Blend sheath intermittent turbulence smoothly via sqrt(xi_sheath)
                 b_sh_std = np.sqrt(bg["var_b_tot"] * (gamma_sh - 1.0)) * scale_r15
                 v_sh_std = np.sqrt(max(bg["var_v_par"], 100.0) * (gamma_sh - 1.0)) * scale_r05
                 s_sh = np.sqrt(xi_sheath)
@@ -1103,42 +1063,38 @@ def run_simulation(cfg):
                 vy_i = vy_i + s_sh * v_sh_std * 0.5 * sh_vy_bank[i]
                 vz_i = vz_i + s_sh * v_sh_std * 0.5 * sh_vz_bank[i]
 
-                # Modulate log-normal thermodynamic fluctuation amplitude & sheath intermittency
-                gn_eff = gn_i * np.sqrt(1.0 - xi_sheath) + sh_gn_bank[i] * s_sh
-                gt_eff = gt_i * np.sqrt(1.0 - xi_sheath) + sh_gt_bank[i] * s_sh
+                gn_i = gn_i * np.sqrt(1.0 - xi_sheath) + sh_gn_bank[i] * s_sh
+                gt_i = gt_i * np.sqrt(1.0 - xi_sheath) + sh_gt_bank[i] * s_sh
                 var_mod_thermo = np.sqrt(
-                    1.0 + (gamma_sh - 1.0) * xi_sheath - (1.0 - eta_q) * xi_mc
+                    np.maximum(1.0 + (gamma_sh - 1.0) * xi_sheath - (1.0 - eta_q) * xi_mc, 1e-4)
                 )
                 sig_ln_n = sig_ln_n * var_mod_thermo
                 sig_ln_t = sig_ln_t * var_mod_thermo
-                gn_i, gt_i = gn_eff, gt_eff
 
-                # 3D Self-Similar Expanding Lundquist Magnetic Cloud
+                # 3D Self-Similar Expanding Lundquist Magnetic Cloud with exact kinematic asymmetry
                 if hits_mc and half_dur_sec_i > 2.0 * dt:
                     tau_fr = (time_sec - t_center_sec_i) / half_dur_sec_i
                     tau_clamped = np.clip(tau_fr, -1.0, 1.0)
 
-                    # Self-similar radial expansion R_MC(t) and flux conservation B_MC,0(t) ~ R(t)^-2
                     v_exp = float(cme_cfg["fr_expansion_speed"])
-                    # Limit expansion fraction so R(t) remains strictly positive over crossing
                     max_dr = 0.4 * r_mc_i_au
                     dr_t = np.clip((v_exp * (time_sec - t_center_sec_i)) / AU_TO_KM, -max_dr, max_dr)
                     r_mc_t = r_mc_i_au + dr_t
                     b_mc0_t = b_mc0_center_i * (r_mc_i_au / r_mc_t) ** 2
 
-                    # Nonlinear chord position from V_MC(t) = V_c - V_exp * tau_fr
-                    x_chord_au = tau_clamped * chord_half_au
+                    # Analytical integration of V_MC(t) = V_c - V_exp * tau over [-1, 1]
+                    eps_exp = min(v_exp / (2.0 * max(v0_cme, 100.0)), 0.45)
+                    tau_asym = np.clip(tau_clamped - eps_exp * (tau_clamped ** 2 - 1.0), -1.0, 1.0)
+                    x_chord_au = tau_asym * chord_half_au
+
                     r_tilde = np.clip(np.sqrt(x_chord_au ** 2 + p0_signed_au ** 2) / r_mc_t, 0.0, 1.0)
                     phi_cyl = np.arctan2(p0_signed_au, x_chord_au)
 
-                    # Exact Lundquist Bessel solutions (chi_0,1 = 2.4048255577)
                     chi_01 = 2.4048255577
                     H_chir = float(cme_cfg["helicity"])
                     b_axial = b_mc0_t * sp.j0(chi_01 * r_tilde)
                     b_poloidal = H_chir * b_mc0_t * sp.j1(chi_01 * r_tilde)
 
-                    # Rotate from cylindrical (a_hat, e_phi) into Cartesian heliocentric frame
-                    # e_phi = -sin(phi_cyl) * e_1 + cos(phi_cyl) * e_2
                     ephi_x = -np.sin(phi_cyl) * e_1[0] + np.cos(phi_cyl) * e_2[0]
                     ephi_y = -np.sin(phi_cyl) * e_1[1] + np.cos(phi_cyl) * e_2[1]
                     ephi_z = -np.sin(phi_cyl) * e_1[2] + np.cos(phi_cyl) * e_2[2]
@@ -1147,25 +1103,22 @@ def run_simulation(cfg):
                     b_mc_y = b_axial * a_hat[1] + b_poloidal * ephi_y
                     b_mc_z = b_axial * a_hat[2] + b_poloidal * ephi_z
 
-                    # Separate AC turbulent fluctuations to apply variance quenching eta_quench inside MC
                     fluct_bx = bx_i - bx_bg_mean
                     fluct_by = by_i - by_bg_mean
                     fluct_bz = bz_i - bz_bg_mean
                     sqrt_eta = np.sqrt(eta_q)
 
-                    # Smooth C^inf blending (Eq. 37 + Eq. 40)
                     bx_i = (1.0 - xi_mc) * bx_i + xi_mc * (b_mc_x + sqrt_eta * fluct_bx)
                     by_i = (1.0 - xi_mc) * by_i + xi_mc * (b_mc_y + sqrt_eta * fluct_by)
                     bz_i = (1.0 - xi_mc) * bz_i + xi_mc * (b_mc_z + sqrt_eta * fluct_bz)
 
-                    # Linear expansion speed profile inside MC + transverse flank deflection
                     vx_i = vx_i - (v_exp * tau_clamped) * xi_mc
                     if p0_abs_au > 0.0:
                         defl = v_exp * (p0_signed_au / r_mc_i_au) * xi_mc
                         vy_i = vy_i + defl * e_2[1]
                         vz_i = vz_i + defl * e_2[2]
 
-        # Final strictly positive log-normal density and temperature (ZERO clipping)
+        # Strictly positive multiplicative log-normal density and temperature (ZERO clipping)
         n_density_i = n_profile_i * np.exp(sig_ln_n * gn_i - 0.5 * sig_ln_n ** 2)
         t_temperature_i = t_profile_i * np.exp(sig_ln_t * gt_i - 0.5 * sig_ln_t ** 2)
 
@@ -1173,7 +1126,7 @@ def run_simulation(cfg):
         v_mag_i = np.sqrt(vx_i ** 2 + vy_i ** 2 + vz_i ** 2)
 
         # ------------------------------------------------------------------
-        # 2.5 Multiscale Diagnostics (Stationary Mask vs Full Window)
+        # 2.5 Multiscale Diagnostics (Stationary Masking)
         # ------------------------------------------------------------------
         diag_mask = stationary_mask_i if flg.get("stationary_diag_only", True) else None
 
@@ -1193,7 +1146,6 @@ def run_simulation(cfg):
 
         mag_comp_i = psd_com_b_i / (psd_dir_b_i + 1e-30)
 
-        # Reference spectral power-law lines anchored just above f_break
         idx_brk_arr = np.where(f_psd >= f_break)[0]
         idx_brk = int(idx_brk_arr[0]) if len(idx_brk_arr) > 0 else max(1, len(f_psd) // 10)
         win_end = min(idx_brk + 15, len(f_psd) - 1)
@@ -1209,10 +1161,7 @@ def run_simulation(cfg):
         y_ref_rho_53_i, y_ref_rho_1_i = anchor_refs(psd_rho_i)
         y_ref_t_53_i, y_ref_t_1_i = anchor_refs(psd_t_i)
 
-        # Flatness & structure-function scaling exponents zeta_q (on stationary mask!)
-        # Note: use a transverse component (bz) for magnetic intermittency calibration
-        # alongside |B|; here we evaluate on bz (pure transverse) for B and vz for V,
-        # or |B| when compressive; using bz avoids non-Gaussian |B| rectification bias!
+        # Flatness & zeta_q evaluated on transverse component B_z (and V_z) to avoid |B| rectification bias
         flat_b_i, _, zeta_b_i = compute_structure_functions_and_flatness(
             bz_i, dt, t_break, tau_steps, q_values=q_values, mask=diag_mask
         )
@@ -1227,7 +1176,6 @@ def run_simulation(cfg):
         )
 
         metrics_i = calculate_probe_metrics(
-            dt=dt,
             b_mag=b_mag_i,
             bx=bx_i,
             by=by_i,
@@ -1249,7 +1197,6 @@ def run_simulation(cfg):
             stationary_mask=stationary_mask_i,
         )
 
-        # Append per-probe results
         out_lists["cme_mask"].append(cme_mask_i)
         out_lists["stationary_mask"].append(stationary_mask_i)
         out_lists["cme_bounds"].append(cme_bounds_h_i)
@@ -1265,6 +1212,7 @@ def run_simulation(cfg):
         out_lists["v"].append(v_mag_i)
         out_lists["n_density"].append(n_density_i)
         out_lists["t_temperature"].append(t_temperature_i)
+        out_lists["p_tot_macro"].append(p_tot_macro_i)
         out_lists["psd_freqs"].append(f_psd)
         out_lists["psd_com_b"].append(psd_com_b_i)
         out_lists["psd_dir_b"].append(psd_dir_b_i)
@@ -1290,14 +1238,18 @@ def run_simulation(cfg):
         out_lists["y_ref_t_1"].append(y_ref_t_1_i)
         out_lists["metrics"].append(metrics_i)
 
+    ragged_keys = {
+        "psd_freqs", "psd_com_b", "psd_dir_b", "psd_dir_v", "psd_rho", "psd_t",
+        "mag_comp", "y_ref_b_53", "y_ref_b_1", "y_ref_v_53", "y_ref_v_1",
+        "y_ref_rho_53", "y_ref_rho_1", "y_ref_t_53", "y_ref_t_1", "metrics",
+    }
     sim_data = {
-        k: (out_lists[k] if k in ("psd_freqs", "psd_com_b", "psd_dir_b", "psd_dir_v", "psd_rho", "psd_t",
-                                   "mag_comp", "y_ref_b_53", "y_ref_b_1", "y_ref_v_53", "y_ref_v_1",
-                                   "y_ref_rho_53", "y_ref_rho_1", "y_ref_t_53", "y_ref_t_1", "metrics")
-            else np.array(out_lists[k]))
+        k: (out_lists[k] if k in ragged_keys else np.array(out_lists[k]))
         for k in keys_list
     }
     sim_data["corr_matrix"] = corr_matrix
+    sim_data["delta_t_adv_sec"] = delta_t_adv_sec
+    sim_data["delta_t_corot_sec"] = delta_t_corot_sec
     sim_data["q_values"] = q_values
     sim_data["zeta_q_theory"] = zeta_q_theory
 
@@ -1402,7 +1354,6 @@ def main():
                 data = data[None, :]
             return data, True
         except FileNotFoundError:
-            # Self-contained fallback matching Table 1 of the paper
             row = [1.0]
             for r, lon in zip(DEFAULT_SHIELD_R_AU, DEFAULT_SHIELD_LON_DEG):
                 row.extend([r, lon])
@@ -1417,20 +1368,23 @@ def main():
     if app_page == "Help & Documentation":
         st.title("Help & Documentation")
         st.markdown("""
-        ### SHIELD Multi-Scale Heliospheric Testbed
+        ### SHIELD Multi-Scale Heliospheric Synthetic Testbed
         This modular synthetic generator couples analytical large-scale heliospheric structures
-        (Parker spiral, localized CIR compression, pressure-balanced HCS/HPS, and self-similar
-        3D expanding Lundquist CMEs with curved fronts) with a stationary multifractal turbulent
-        cascade confined to the inertial range ($\tau < T_{\\mathrm{break}}$).
+        (Parker spiral, localized CIR compression, total-pressure-balanced HCS/HPS, and
+        self-similar 3D expanding Lundquist CMEs with curved fronts) with a stationary
+        multifractal turbulent cascade confined to the inertial range ($\\tau \\le T_{\\mathrm{break}}$).
 
-        **Key physical properties:**
-        - **Intermittency:** Continuous stationary log-normal multiplicative cascade (Bacry–Muzy / Lübke et al. 2024)
-          or inertial-range-confined random-shifted binomial $p$-model, with exact analytical scaling exponents $\\zeta_q$.
-        - **Alfvénic coupling:** Formulated in Alfvén units on transverse components with explicit separation of
-          Alfvén ratio $r_A$ and correlation $\\rho_{vb}$, and polarity-consistent sign reversal across the HCS.
-        - **Radial evolution:** Exact WKB scaling ($\\delta b_\\perp \\propto r^{-3/2}$, $\\delta v_\\perp \\propto r^{-1/2}$)
-          for transverse Alfvénic modes and multiplicative log-normal positive thermodynamics for $n$ and $T$ (zero clipping).
-        - **Multi-point correlation:** Advective inter-node spatial correlation along Parker-spiral flux tubes via Cholesky mixing.
+        **Key physical features:**
+        - **Intermittency:** Continuous stationary log-normal multiplicative cascade
+          (Bacry–Muzy / Lübke et al. 2024, default $\\lambda^2 = 0.02 \\Rightarrow \\zeta_4 = 1.253$)
+          or inertial-range-confined random-shifted binomial $p$-model (default $p_{\\mathrm{sim}} = 0.60$).
+        - **Alfvénic coupling:** Formulated in Alfvén units on transverse modes only, with explicit
+          separation of Alfvén ratio $r_A$ and correlation $\\rho_{vb}$, and polarity-consistent
+          sign inversion $-\\Pi(t)$ across the HCS.
+        - **Radial scaling:** Exact WKB scaling ($\\delta b_\\perp \\propto r^{-3/2}$, $\\delta v_\\perp \\propto r^{-1/2}$)
+          and multiplicative log-normal thermodynamics for $n$ and $T$ (strictly positive, zero clipping).
+        - **Multi-point advection:** Radial advective spatial correlation $C_{ij}$ via Cholesky mixing
+          of underlying Gaussian fields (preserving exact marginal PSD and $\\zeta_q$).
         """)
         st.stop()
 
@@ -1439,7 +1393,7 @@ def main():
         sim_day = st.sidebar.slider("Mission day (orbit position)", 1, int(len(orbit_data)), 1)
     else:
         sim_day = 1
-        st.sidebar.caption("Using default 9-node constellation (Table 1).")
+        st.sidebar.caption("Using default 9-node SHIELD constellation (Table 1).")
 
     r_probes = [float(orbit_data[sim_day - 1, 1 + 2 * i]) for i in range(num_probes)]
     lon_probes = [float(orbit_data[sim_day - 1, 2 + 2 * i]) for i in range(num_probes)]
@@ -1475,16 +1429,16 @@ def main():
         cascade_model = "lognormal" if "log-normal" in cascade_label else "p_model_confined"
         lambda2 = st.slider(
             "Log-normal intermittency parameter (lambda^2)",
-            0.0, 0.15, 0.05, step=0.005,
-            help="0 = Gaussian; 0.03-0.06 reproduces observed solar wind zeta_q and flatness",
+            0.0, 0.12, 0.02, step=0.005,
+            help="0 = Gaussian; 0.02 gives zeta_4 = 1.253, matching solar-wind observations",
         )
         p_param = st.slider(
             "Binomial p_sim parameter (variance-modulated)",
-            0.50, 0.85, 0.65, step=0.01,
-            help="0.5 = Gaussian; note zeta_4 = 4/3 - log2(2(p^2+(1-p)^2))",
+            0.50, 0.80, 0.60, step=0.01,
+            help="0.5 = Gaussian; 0.60 gives zeta_4 = 1.277 (equivalent to classical p_RSH = 0.70)",
         )
 
-        enable_advective_corr = st.checkbox("Enable inter-node advective correlation", value=True)
+        enable_advective_corr = st.checkbox("Enable inter-node radial advective correlation", value=True)
         lambda_perp_au = st.number_input("Transverse correlation length lambda_perp [au]", value=0.015, format="%.4f", min_value=0.001)
         tau_c_hours = st.number_input("Eddy-turnover decorrelation time tau_c [h]", value=12.0, min_value=0.5)
 
@@ -1537,8 +1491,8 @@ def main():
 
         st.markdown("**Sheath turbulence & MC quenching**")
         sheath_var_amp = st.number_input("Sheath variance amplification Gamma_sheath", value=4.0, min_value=1.0)
-        sheath_lambda2 = st.slider("Sheath intrinsic intermittency lambda^2_sheath", 0.0, 0.20, 0.09, step=0.005)
-        sheath_p_param = st.slider("Sheath binomial p_sim", 0.50, 0.85, 0.72, step=0.01)
+        sheath_lambda2 = st.slider("Sheath intrinsic intermittency lambda^2_sheath", 0.0, 0.15, 0.05, step=0.005)
+        sheath_p_param = st.slider("Sheath binomial p_sim", 0.50, 0.80, 0.68, step=0.01)
         cme_sheath_t_scale = st.number_input("Sheath heating multiplier", value=1.3, min_value=1.0)
         mc_var_quench = st.slider("MC variance quenching factor eta_quench", 0.01, 1.0, 0.09, step=0.02)
 
@@ -1634,8 +1588,8 @@ def main():
     st.title("SHIELD Multi-Scale Heliospheric Synthetic Testbed")
     st.markdown(
         "Generates multi-point synthetic time series combining analytical large-scale heliospheric structures "
-        "(Parker spiral, localized CIRs, pressure-balanced HCS/HPS, expanding 3D Lundquist CMEs) with calibrated "
-        "inertial-range multifractal turbulence and advective inter-node correlation."
+        "(Parker spiral, localized CIRs, total-pressure-balanced HCS/HPS, expanding 3D Lundquist CMEs) with "
+        "calibrated inertial-range multifractal turbulence and radial advective inter-node correlation."
     )
     st.markdown("---")
 
@@ -1659,7 +1613,6 @@ def main():
         t_break_min = run_cfg["simulation"]["t_break"] / 60.0
         f_break = 1.0 / run_cfg["simulation"]["t_break"]
 
-        # Constellation geometry + Spatial correlation matrix side-by-side
         col_orb, col_corr = st.columns([1.2, 1.0])
         with col_orb:
             st.markdown("### Constellation geometry (ecliptic plane)")
