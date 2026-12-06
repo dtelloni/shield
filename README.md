@@ -23,6 +23,6 @@ Interactive web interface (no installation required):
 ## Quick start
 
 ```bash
-git clone [https://github.com/](https://github.com/)<GITHUB_USER>/<REPO_NAME>.git
+git clone [https://github.com/](https://github.com/)dtelloni/shield.git
 cd <REPO_NAME>
 pip install -r requirements.txt
