@@ -1357,22 +1357,21 @@ if st.session_state.get('sim_completed', False):
 
         p_idx = int(selected_probe.split(" ")[1]) - 1
 
-        if export_sim:
-            if sim_b:
-                data_columns.extend([sim_data['bx'][p_idx], sim_data['by'][p_idx], sim_data['bz'][p_idx], sim_data['b'][p_idx]])
-                header_names.extend(["Bx [nT]", "By [nT]", "Bz [nT]", "B [nT]"])
+        if sim_b:
+            data_columns.extend([sim_data['bx'][p_idx], sim_data['by'][p_idx], sim_data['bz'][p_idx], sim_data['b'][p_idx]])
+            header_names.extend(["Bx [nT]", "By [nT]", "Bz [nT]", "B [nT]"])
 
-            if sim_v:
-                data_columns.extend([sim_data['vx'][p_idx], sim_data['vy'][p_idx], sim_data['vz'][p_idx], sim_data['v'][p_idx]])
-                header_names.extend(["Vx [km/s]", "Vy [km/s]", "Vz [km/s]", "V [km/s]"])
+        if sim_v:
+            data_columns.extend([sim_data['vx'][p_idx], sim_data['vy'][p_idx], sim_data['vz'][p_idx], sim_data['v'][p_idx]])
+            header_names.extend(["Vx [km/s]", "Vy [km/s]", "Vz [km/s]", "V [km/s]"])
 
-            if sim_n:
-                data_columns.extend([sim_data['n_density'][p_idx]])
-                header_names.extend(["n [1/cm3]"])
+        if sim_n:
+            data_columns.extend([sim_data['n_density'][p_idx]])
+            header_names.extend(["n [1/cm3]"])
 
-            if sim_t:
-                data_columns.extend([sim_data['t_temperature'][p_idx]])
-                header_names.extend(["T [K]"])
+        if sim_t:
+            data_columns.extend([sim_data['t_temperature'][p_idx]])
+            header_names.extend(["T [K]"])
 
         if len(data_columns) == 1:
             st.warning("⚠️ Check at least one variable")
