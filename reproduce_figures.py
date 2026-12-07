@@ -424,7 +424,7 @@ def generate_paper_figures(audit_results):
     axs[2].semilogx(taus_ns, f_g_step, "m^-", ms=4, lw=1.2, label=r"Gaussian + $15\%$ ($10\times$ variance burst)")
     axs[2].semilogx(taus_ns, f_int, "ko-", ms=4, lw=1.2, label=r"Intermittent ($\lambda^2=0.02$)")
     axs[2].semilogx(taus_ns, f_int_sc, "c+", ms=6, mew=1.3, label=r"Same $\times 4$ constant variance")
-    axs[2].axhline(3.0, color="b", ls=":", lw=1.0)
+    axs[2].axhline(3.0, color="b", ls=":", lw=1.0, label=r"Gaussian ($\mathcal{F}=3$)")
     axs[2].set_xlabel(r"Timescale $\tau\,\,[\mathrm{min}]$")
     axs[2].set_ylabel(r"$\mathcal{F}(\tau)$")
     axs[2].set_title("(c) Intermittency vs non-stationarity")
